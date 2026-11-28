@@ -16,11 +16,13 @@ import com.wireguard.config.Peer
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
+import java.util.concurrent.Executors
 
 /**
  * WireGuard-туннель WDTT (режим VPN поверх локальной Go-пиры).
@@ -47,6 +49,11 @@ class WgTunnelHelper(
     private companion object {
         const val EMPTY_WHITELIST_MESSAGE = "В режиме БС выберите хотя бы одно приложение"
         val wgMutex = Mutex()
+        // Выделенный поток только для libwg-go.so: не пересекается в Dispatchers.IO
+        // с потоками, вызывающими libbox (libgojni.so), что исключает конфликт Go TLS.
+        val wgDispatcher = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "wg-backend").apply { isDaemon = true }
+        }.asCoroutineDispatcher()
         var sharedTunnel: WgTunnel? = null
         var disabledByEmptyWhitelist = false
     }
@@ -90,7 +97,7 @@ class WgTunnelHelper(
         goDnsPreset: String,
         onRoutesChanged: suspend () -> Unit,
         forceFullTunnel: Boolean,
-    ) = withContext(Dispatchers.IO) {
+    ) = withContext(wgDispatcher) {
         try {
             if (VpnService.prepare(appContext) != null) {
                 throw IllegalStateException("VPN-разрешение не выдано")
@@ -252,7 +259,7 @@ class WgTunnelHelper(
         onRoutesChanged: suspend () -> Unit,
         forceFullTunnel: Boolean = false,
     ) = wgMutex.withLock {
-        withContext(Dispatchers.IO) {
+        withContext(wgDispatcher) {
             try {
                 if (configString == null) return@withContext
                 startTunnelLocked(configString, tun, transportPackages, goDnsPreset, onRoutesChanged, forceFullTunnel)
@@ -270,15 +277,17 @@ class WgTunnelHelper(
     }
 
     suspend fun watchdogState(): WatchdogState = wgMutex.withLock {
-        when {
-            disabledByEmptyWhitelist -> WatchdogState.DISABLED_BY_EMPTY_WHITELIST
-            isSharedTunnelUpLocked() -> WatchdogState.UP
-            else -> WatchdogState.DOWN
+        withContext(wgDispatcher) {
+            when {
+                disabledByEmptyWhitelist -> WatchdogState.DISABLED_BY_EMPTY_WHITELIST
+                isSharedTunnelUpLocked() -> WatchdogState.UP
+                else -> WatchdogState.DOWN
+            }
         }
     }
 
     suspend fun stopTunnel() = wgMutex.withLock {
-        withContext(Dispatchers.IO) {
+        withContext(wgDispatcher) {
             try {
                 BypassRoutes.stopAutoRefresh()
                 sharedTunnel?.let {

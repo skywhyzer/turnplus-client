@@ -34,6 +34,9 @@ class TurnplusApplication : Application() {
         private set
 
     override fun onCreate() {
+        // Отключаем асинхронную преемпцию по SIGURG в Go-рантаймах (libbox + libwg-go),
+        // чтобы два Go c-shared рантайма в одном процессе не мешали друг другу сигналами.
+        runCatching { android.system.Os.setenv("GODEBUG", "asyncpreemptoff=1", false) }
         super.onCreate()
         settings = AppSettings(this)
         registry = ServerRegistry(this)

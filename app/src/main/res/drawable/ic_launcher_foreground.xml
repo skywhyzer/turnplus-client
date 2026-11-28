@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- T (белый акцент TURNPLUS) -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M26,35h30v8h-11v30h-8v-30h-11z" />
+    <!-- + (фирменный синий #42A5F5) -->
+    <path
+        android:fillColor="#FF42A5F5"
+        android:pathData="M67,43h8v7h7v8h-7v7h-8v-7h-7v-8h7z" />
+</vector>

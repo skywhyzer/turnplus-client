@@ -4,4 +4,6 @@
 -keep class com.wireguard.** { *; }
 -keep class io.nekohasekai.** { *; }
 -keep class libbox.** { *; }
+-keep class go.** { *; }
 -dontwarn com.wireguard.**
+-dontwarn go.**

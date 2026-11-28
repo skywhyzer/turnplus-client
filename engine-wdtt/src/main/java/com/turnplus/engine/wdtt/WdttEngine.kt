@@ -111,6 +111,7 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
     /** Единый управляемый scope движка (защита от утечек, как TunnelManager.scope). */
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val startMutex = Mutex()
+    private val stopMutex = Mutex()
     private val reconnectMutex = Mutex()
 
     /** Строки в stdin Go-процесса пишутся из разных потоков — не даём им перемешаться. */
@@ -1371,7 +1372,11 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
      * [failure] != null — оставить причину в состоянии (Failed), иначе Stopped
      * (но уже Failed-состояние не затираем).
      */
-    private suspend fun internalStop(failure: EngineState.Failed?): Result<Unit> {
+    private suspend fun internalStop(failure: EngineState.Failed?): Result<Unit> = stopMutex.withLock {
+        val hasProcess = process != null
+        if (!running && currentParams == null && !hasProcess && failure == null) {
+            return@withLock Result.success(Unit)
+        }
         stopping = true
         pendingManualDiag = false
         captchaPending = false
@@ -1405,7 +1410,7 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
             emitLog("stopped", "Туннель остановлен", 50)
         }
         Log.i(TAG, "internalStop: сессия остановлена (hadSession=$hadSession)")
-        return Result.success(Unit)
+        return@withLock Result.success(Unit)
     }
 
     // ==================== Управление процессом ====================
