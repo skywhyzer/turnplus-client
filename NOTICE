@@ -34,6 +34,8 @@ GPL-3.0 для данного распространения.
 ----------------------------------------------------------------
 - sing-box (режим Universal VPN): github.com/SagerNet/sing-box
   и обвязка experimental/libbox — GNU GPL-3.0.
+- Xray-core (поддержка VLESS XHTTP в Universal VPN): github.com/XTLS/Xray-core —
+  Mozilla Public License 2.0 (MPL-2.0).
 - wireguard-android (GoBackend): com.wireguard.android:tunnel —
   Apache License 2.0.
 - pion/turn, pion/dtls и прочие Go-зависимости — по их собственным

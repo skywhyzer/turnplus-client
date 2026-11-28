@@ -111,6 +111,9 @@ class UniversalEngine private constructor(private val appContext: Context) : Vpn
     private var commandClient: CommandClient? = null
 
     @Volatile
+    private var xrayProcess: XrayProcessRunner? = null
+
+    @Volatile
     private var running = false
 
     override val isRunning: Boolean
@@ -131,7 +134,7 @@ class UniversalEngine private constructor(private val appContext: Context) : Vpn
                 IllegalStateException("Перед start() необходимо вызвать setTargetServer() для ${universal.server.id}"),
             )
 
-        if (running || commandServer != null) {
+        if (running || commandServer != null || xrayProcess != null) {
             stopInternal(emitStopped = false)
         }
 
@@ -141,14 +144,24 @@ class UniversalEngine private constructor(private val appContext: Context) : Vpn
             return@withLock Result.failure(IllegalStateException(msg))
         }
 
-        _state.value = EngineState.Connecting("Подготовка конфигурации sing-box…")
+        _state.value = EngineState.Connecting("Подготовка конфигурации…")
         _stats.value = null
 
         return@withLock withContext(Dispatchers.IO) {
             try {
                 ensureLibboxSetup()
 
-                val configJson = SingBoxConfigBuilder.buildTunnelConfig(spec, universal.tun)
+                val configJson = if (XrayConfigBuilder.requiresXray(spec)) {
+                    _state.value = EngineState.Connecting("Запуск ядра Xray (XHTTP)…")
+                    val socksPort = findFreePort()
+                    val xrayJson = XrayConfigBuilder.buildConfig(spec, socksPort, universal.tun.dnsServers)
+                    xrayProcess = XrayProcessRunner.start(appContext, xrayJson, socksPort) { line, isErr ->
+                        emitLog("xray", line, weight = if (isErr) 70 else 15, isError = isErr)
+                    }
+                    SingBoxConfigBuilder.buildSocksBridgeTunnelConfig(socksPort, universal.tun)
+                } else {
+                    SingBoxConfigBuilder.buildTunnelConfig(spec, universal.tun)
+                }
                 Libbox.checkConfig(configJson)
 
                 _state.value = EngineState.Connecting("Подъём VPN-интерфейса…")
@@ -235,6 +248,12 @@ class UniversalEngine private constructor(private val appContext: Context) : Vpn
             runCatching { server.close() }
         }
 
+        val xray = xrayProcess
+        xrayProcess = null
+        if (xray != null) {
+            runCatching { xray.stop() }
+        }
+
         UniversalVpnService.revokeCallback = null
         UniversalVpnService.instance?.let { svc ->
             runCatching { svc.closeTun() }
@@ -261,35 +280,48 @@ class UniversalEngine private constructor(private val appContext: Context) : Vpn
 
         return withContext(Dispatchers.IO) {
             var ephemeralServer: CommandServer? = null
+            var ephemeralXray: XrayProcessRunner? = null
             var acquiredMonitor = false
             try {
-                ensureLibboxSetup()
-                val socksPort = findFreePort()
-                val probeJson = SingBoxConfigBuilder.buildProbeConfig(spec, socksPort)
-                Libbox.checkConfig(probeJson)
+                val rttMs = if (XrayConfigBuilder.requiresXray(spec)) {
+                    val socksPort = findFreePort()
+                    val xrayJson = XrayConfigBuilder.buildConfig(spec, socksPort)
+                    withTimeoutOrNull(TEST_TOTAL_TIMEOUT_MS) {
+                        val runner = XrayProcessRunner.start(appContext, xrayJson, socksPort)
+                        ephemeralXray = runner
+                        val startedAt = System.nanoTime()
+                        probeViaSocks5(socksPort)
+                        ((System.nanoTime() - startedAt) / 1_000_000L).coerceAtLeast(1L)
+                    }
+                } else {
+                    ensureLibboxSetup()
+                    val socksPort = findFreePort()
+                    val probeJson = SingBoxConfigBuilder.buildProbeConfig(spec, socksPort)
+                    Libbox.checkConfig(probeJson)
 
-                UniversalNetworkMonitor.acquire(appContext)
-                acquiredMonitor = true
+                    UniversalNetworkMonitor.acquire(appContext)
+                    acquiredMonitor = true
 
-                val noopHandler = object : CommandServerHandler {
-                    override fun connectSSHAgent(): Int = -1
-                    override fun getSystemProxyStatus(): SystemProxyStatus = SystemProxyStatus()
-                    override fun serviceReload() = Unit
-                    override fun serviceStop() = Unit
-                    override fun setSystemProxyEnabled(enabled: Boolean) = Unit
-                    override fun triggerNativeCrash() = Unit
-                    override fun writeDebugMessage(message: String?) = Unit
-                }
+                    val noopHandler = object : CommandServerHandler {
+                        override fun connectSSHAgent(): Int = -1
+                        override fun getSystemProxyStatus(): SystemProxyStatus = SystemProxyStatus()
+                        override fun serviceReload() = Unit
+                        override fun serviceStop() = Unit
+                        override fun setSystemProxyEnabled(enabled: Boolean) = Unit
+                        override fun triggerNativeCrash() = Unit
+                        override fun writeDebugMessage(message: String?) = Unit
+                    }
 
-                val server = CommandServer(noopHandler, BasePlatformInterface(appContext))
-                ephemeralServer = server
-                // Намеренно НЕ вызываем server.start(): без gRPC-сокета не будет
-                // конфликта с command.sock уже работающего VPN-туннеля.
-                val rttMs = withTimeoutOrNull(TEST_TOTAL_TIMEOUT_MS) {
-                    server.startOrReloadService(probeJson, OverrideOptions())
-                    val startedAt = System.nanoTime()
-                    probeViaSocks5(socksPort)
-                    ((System.nanoTime() - startedAt) / 1_000_000L).coerceAtLeast(1L)
+                    val server = CommandServer(noopHandler, BasePlatformInterface(appContext))
+                    ephemeralServer = server
+                    // Намеренно НЕ вызываем server.start(): без gRPC-сокета не будет
+                    // конфликта с command.sock уже работающего VPN-туннеля.
+                    withTimeoutOrNull(TEST_TOTAL_TIMEOUT_MS) {
+                        server.startOrReloadService(probeJson, OverrideOptions())
+                        val startedAt = System.nanoTime()
+                        probeViaSocks5(socksPort)
+                        ((System.nanoTime() - startedAt) / 1_000_000L).coerceAtLeast(1L)
+                    }
                 } ?: return@withContext LatencyResult(
                     TestOutcome.TIMEOUT,
                     null,
@@ -327,6 +359,7 @@ class UniversalEngine private constructor(private val appContext: Context) : Vpn
                 }
                 LatencyResult(outcome, null, msg)
             } finally {
+                runCatching { ephemeralXray?.stop() }
                 runCatching { ephemeralServer?.closeService() }
                 runCatching { ephemeralServer?.close() }
                 if (acquiredMonitor) {

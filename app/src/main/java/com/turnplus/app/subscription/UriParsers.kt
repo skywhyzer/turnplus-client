@@ -34,6 +34,7 @@ private const val VK_CALL_JOIN_MARKER = "/call/join/"
 private val VLESS_EXTRA_KEYS = listOf(
     "security", "sni", "fp", "pbk", "sid", "spsw", "type",
     "host", "path", "serviceName", "flow", "headerType",
+    "mode", "extra", "alpn", "spx", "encryption",
 )
 
 /** Ключи hysteria2-параметров, попадающих в extras. */

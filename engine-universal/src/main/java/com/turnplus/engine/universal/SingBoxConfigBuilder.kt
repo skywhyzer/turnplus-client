@@ -22,7 +22,31 @@ internal object SingBoxConfigBuilder {
     private const val DIRECT_TAG = "direct"
 
     /** Полная VPN-конфигурация с TUN-inbound и маршрутизацией. */
-    fun buildTunnelConfig(spec: ProxySpec, tun: TunParams, detailedLogs: Boolean = false): String {
+    fun buildTunnelConfig(spec: ProxySpec, tun: TunParams, detailedLogs: Boolean = false): String =
+        buildTunnelConfigWithOutbound(buildOutbound(spec), tun, detailedLogs)
+
+    /**
+     * Полная VPN-конфигурация, направляющая весь TUN-трафик в локальный SOCKS5-прокси
+     * (используется для моста TUN -> внешнего процесса libxray.so, например VLESS XHTTP).
+     */
+    fun buildSocksBridgeTunnelConfig(
+        socksPort: Int,
+        tun: TunParams,
+        detailedLogs: Boolean = false,
+    ): String {
+        val socksOutbound = JSONObject()
+            .put("type", "socks")
+            .put("tag", PROXY_TAG)
+            .put("server", "127.0.0.1")
+            .put("server_port", socksPort)
+        return buildTunnelConfigWithOutbound(socksOutbound, tun, detailedLogs)
+    }
+
+    private fun buildTunnelConfigWithOutbound(
+        proxyOutbound: JSONObject,
+        tun: TunParams,
+        detailedLogs: Boolean,
+    ): String {
         val bypass = parseBypassRules(tun.bypassRules)
         val root = JSONObject()
 
@@ -39,7 +63,7 @@ internal object SingBoxConfigBuilder {
         root.put(
             "outbounds",
             JSONArray()
-                .put(buildOutbound(spec))
+                .put(proxyOutbound)
                 .put(JSONObject().put("type", "direct").put("tag", DIRECT_TAG)),
         )
         root.put("route", buildRouteConfig(bypass))
@@ -143,7 +167,6 @@ internal object SingBoxConfigBuilder {
             .put("mtu", if (tun.mtu > 0) tun.mtu else DEFAULT_TUN_MTU)
             .put("auto_route", true)
             .put("strict_route", true)
-            .put("stack", "gvisor")
 
         if (bypass.cidrs.isNotEmpty()) {
             inbound.put("route_exclude_address", JSONArray(bypass.cidrs))
