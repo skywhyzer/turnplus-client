@@ -144,6 +144,7 @@ class AppSettings(context: Context) {
         private val AUTO_CONNECT = booleanPreferencesKey("auto_connect")
         private val SUBSCRIPTIONS_AUTO_REFRESH_HOURS = intPreferencesKey("subscriptions_auto_refresh_hours")
         private val AUTO_SELECT_BEST = booleanPreferencesKey("auto_select_best")
+        private val OPEN_LOGS_ON_CONNECT = booleanPreferencesKey("open_logs_on_connect")
     }
 
     private val dataStore = context.applicationContext.turnplusSettingsDataStore
@@ -323,6 +324,13 @@ class AppSettings(context: Context) {
 
     suspend fun setAutoSelectBest(value: Boolean) {
         dataStore.edit { prefs -> prefs[AUTO_SELECT_BEST] = value }
+    }
+
+    /** Открывать вкладку «Логи» сразу после нажатия «Подключить». По умолчанию false. */
+    fun openLogsOnConnect(): Flow<Boolean> = data.map { it[OPEN_LOGS_ON_CONNECT] ?: false }
+
+    suspend fun setOpenLogsOnConnect(value: Boolean) {
+        dataStore.edit { prefs -> prefs[OPEN_LOGS_ON_CONNECT] = value }
     }
 
     // ═══ Агрегированные параметры ═══

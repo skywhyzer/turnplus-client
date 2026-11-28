@@ -91,6 +91,7 @@ fun AppScaffold(activity: ComponentActivity) {
     val scope = rememberCoroutineScope()
 
     var pendingConnect by rememberSaveable { mutableStateOf(false) }
+    var pendingOpenLogs by rememberSaveable { mutableStateOf(false) }
     var autoConnectDone by rememberSaveable { mutableStateOf(false) }
     var selectedTab by rememberSaveable { mutableStateOf(MainTab.HOME) }
     var activeOverlay by rememberSaveable { mutableStateOf<OverlayScreen?>(null) }
@@ -99,7 +100,10 @@ fun AppScaffold(activity: ComponentActivity) {
         activeOverlay = null
     }
 
-    suspend fun connectAndStartService() {
+    suspend fun connectAndStartService(openLogsIfEnabled: Boolean) {
+        if (openLogsIfEnabled && AppSettings(context).openLogsOnConnect().first()) {
+            selectedTab = MainTab.LOGS
+        }
         val connectResult = ConnectionManager.connect(context, activity)
         val state = ConnectionManager.uiState.value.engineState
         if (connectResult.isSuccess &&
@@ -113,19 +117,22 @@ fun AppScaffold(activity: ComponentActivity) {
         ActivityResultContracts.StartActivityForResult(),
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK && pendingConnect) {
-            scope.launch { connectAndStartService() }
+            val openLogs = pendingOpenLogs
+            scope.launch { connectAndStartService(openLogsIfEnabled = openLogs) }
         }
         pendingConnect = false
+        pendingOpenLogs = false
     }
 
-    fun connectWithPermissionFlow() {
+    fun connectWithPermissionFlow(fromUser: Boolean) {
         scope.launch {
             val prepareIntent: Intent? = ConnectionManager.prepareIntent(context)
             if (prepareIntent != null) {
                 pendingConnect = true
+                pendingOpenLogs = fromUser
                 vpnPermissionLauncher.launch(prepareIntent)
             } else {
-                connectAndStartService()
+                connectAndStartService(openLogsIfEnabled = fromUser)
             }
         }
     }
@@ -137,7 +144,7 @@ fun AppScaffold(activity: ComponentActivity) {
         if (!autoConnect) return@LaunchedEffect
         if (ConnectionManager.uiState.value.engineState is EngineState.Connected) return@LaunchedEffect
         delay(1000)
-        connectWithPermissionFlow()
+        connectWithPermissionFlow(fromUser = false)
     }
 
     when (activeOverlay) {
@@ -187,7 +194,7 @@ fun AppScaffold(activity: ComponentActivity) {
                     when (selectedTab) {
                         MainTab.HOME -> HomeScreen(
                             context = context,
-                            onVpnPermissionNeeded = { connectWithPermissionFlow() },
+                            onVpnPermissionNeeded = { connectWithPermissionFlow(fromUser = true) },
                             onOpenDiagnostics = { activeOverlay = OverlayScreen.DIAGNOSTICS },
                             onOpenSettings = { activeOverlay = OverlayScreen.SETTINGS },
                             onOpenSubscriptions = { selectedTab = MainTab.SUBSCRIPTIONS },

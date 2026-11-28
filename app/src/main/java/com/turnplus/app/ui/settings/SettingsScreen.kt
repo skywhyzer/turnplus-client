@@ -49,6 +49,7 @@ fun SettingsScreen(
     val autoRefreshHours by remember(appSettings) { appSettings.subscriptionsAutoRefreshHours() }.collectAsState(initial = -1)
     val autoConnect by remember(appSettings) { appSettings.autoConnect() }.collectAsState(initial = false)
     val autoSelectBest by remember(appSettings) { appSettings.autoSelectBest() }.collectAsState(initial = false)
+    val openLogsOnConnect by remember(appSettings) { appSettings.openLogsOnConnect() }.collectAsState(initial = false)
     val logMaxEntries by remember(appSettings) { appSettings.logMaxEntries() }.collectAsState(initial = 0)
     val detailedLogs by remember(appSettings) { appSettings.detailedLogs() }.collectAsState(initial = false)
 
@@ -215,6 +216,12 @@ fun SettingsScreen(
                     subtitle = "Выбирать лучший сервер автоматически",
                     checked = autoSelectBest,
                 ) { checked -> appSettings.setAutoSelectBest(checked) }
+
+                SwitchRow(
+                    title = "Открывать логи при подключении",
+                    subtitle = "После нажатия «Подключить» сразу переходить в логи",
+                    checked = openLogsOnConnect,
+                ) { checked -> appSettings.setOpenLogsOnConnect(checked) }
             }
 
             // ——— Логи ———

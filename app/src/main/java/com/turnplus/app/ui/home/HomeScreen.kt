@@ -192,307 +192,320 @@ fun HomeScreen(
         }
     }
 
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        // ─── Самый верх: шапка + переключатель режима подключения ───
-        item(key = "header") {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(10.dp)
-                            .clip(CircleShape)
-                            .background(statusColor),
-                    )
-                    Spacer(Modifier.width(10.dp))
-                    Text(
-                        text = "TURNPLUS",
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.weight(1f),
-                    )
-                    IconButton(onClick = onOpenDiagnostics) {
-                        Icon(
-                            imageVector = Icons.Outlined.Speed,
-                            contentDescription = "Диагностика",
-                        )
-                    }
-                    IconButton(onClick = onOpenSettings) {
-                        Icon(
-                            imageVector = Icons.Outlined.Settings,
-                            contentDescription = "Настройки",
-                        )
-                    }
-                }
-
-                if (showModeSwitcher) {
-                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                        SegmentedButton(
-                            selected = mode == AppMode.WDTT,
-                            onClick = {
-                                if (mode != AppMode.WDTT) {
-                                    scope.launch { settings.setAppMode(AppMode.WDTT) }
-                                }
-                            },
-                            shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
-                        ) { Text("WDTT", maxLines = 1, softWrap = false) }
-                        SegmentedButton(
-                            selected = mode == AppMode.UNIVERSAL,
-                            onClick = {
-                                if (mode != AppMode.UNIVERSAL) {
-                                    scope.launch { settings.setAppMode(AppMode.UNIVERSAL) }
-                                }
-                            },
-                            shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
-                        ) { Text("Universal", maxLines = 1, softWrap = false) }
-                    }
-                }
-            }
-        }
-
-        // ─── Карточка состояния, подключения и статистики ───
-        item(key = "status_card") {
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(16.dp),
-                color = MaterialTheme.colorScheme.surface,
-                border = BorderStroke(
-                    width = 1.dp,
-                    color = if (isOn) statusColor.copy(alpha = 0.45f) else MaterialTheme.colorScheme.outlineVariant,
-                ),
-            ) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
+    Column(modifier = Modifier.fillMaxSize()) {
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            // ─── Самый верх: шапка + переключатель режима подключения ───
+            item(key = "header") {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = statusText,
-                                style = MaterialTheme.typography.titleLarge,
-                                fontWeight = FontWeight.SemiBold,
-                                color = statusColor,
-                            )
-                            Text(
-                                text = ui.selectedServerName.ifBlank { "Сервер не выбран" },
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
+                        Box(
+                            modifier = Modifier
+                                .size(10.dp)
+                                .clip(CircleShape)
+                                .background(statusColor),
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Text(
+                            text = "TURNPLUS",
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.weight(1f),
+                        )
+                        IconButton(onClick = onOpenDiagnostics) {
+                            Icon(
+                                imageVector = Icons.Outlined.Speed,
+                                contentDescription = "Диагностика",
                             )
                         }
-                        ui.latencyMs?.let { ms ->
-                            Surface(
-                                shape = RoundedCornerShape(10.dp),
-                                color = MaterialTheme.colorScheme.surfaceVariant,
-                            ) {
+                        IconButton(onClick = onOpenSettings) {
+                            Icon(
+                                imageVector = Icons.Outlined.Settings,
+                                contentDescription = "Настройки",
+                            )
+                        }
+                    }
+
+                    if (showModeSwitcher) {
+                        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                            SegmentedButton(
+                                selected = mode == AppMode.WDTT,
+                                onClick = {
+                                    if (mode != AppMode.WDTT) {
+                                        scope.launch { settings.setAppMode(AppMode.WDTT) }
+                                    }
+                                },
+                                shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
+                            ) { Text("WDTT", maxLines = 1, softWrap = false) }
+                            SegmentedButton(
+                                selected = mode == AppMode.UNIVERSAL,
+                                onClick = {
+                                    if (mode != AppMode.UNIVERSAL) {
+                                        scope.launch { settings.setAppMode(AppMode.UNIVERSAL) }
+                                    }
+                                },
+                                shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
+                            ) { Text("Universal", maxLines = 1, softWrap = false) }
+                        }
+                    }
+                }
+            }
+
+            // ─── Карточка состояния и статистики ───
+            item(key = "status_card") {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(
+                        width = 1.dp,
+                        color = if (isOn) statusColor.copy(alpha = 0.45f) else MaterialTheme.colorScheme.outlineVariant,
+                    ),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "$ms мс",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = latencyColor(ms),
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                    text = statusText,
+                                    style = MaterialTheme.typography.titleLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = statusColor,
+                                )
+                                Text(
+                                    text = ui.selectedServerName.ifBlank { "Сервер не выбран" },
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            ui.latencyMs?.let { ms ->
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = MaterialTheme.colorScheme.surfaceVariant,
+                                ) {
+                                    Text(
+                                        text = "$ms мс",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = latencyColor(ms),
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                    )
+                                }
+                            }
+                        }
+
+                        if (engineState is EngineState.Connecting && engineState.step.isNotBlank()) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(14.dp),
+                                    strokeWidth = 2.dp,
+                                )
+                                Text(
+                                    text = engineState.step,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = TurnplusColors.terminalBlue,
+                                )
+                            }
+                        }
+
+                        if (engineState is EngineState.Failed && engineState.message.isNotBlank()) {
+                            Text(
+                                text = engineState.message,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TurnplusColors.terminalRed,
+                            )
+                        }
+
+                        if (stats != null || isOn) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                StatTile(
+                                    label = "Воркеры",
+                                    value = stats?.activeWorkers?.toString() ?: "—",
+                                    modifier = Modifier.weight(1f),
+                                )
+                                StatTile(
+                                    label = "Принято",
+                                    value = stats?.let { formatMb(it.downMb) } ?: "—",
+                                    modifier = Modifier.weight(1f),
+                                )
+                                StatTile(
+                                    label = "Отправлено",
+                                    value = stats?.let { formatMb(it.upMb) } ?: "—",
+                                    modifier = Modifier.weight(1f),
                                 )
                             }
                         }
                     }
+                }
+            }
 
-                    if (engineState is EngineState.Connecting && engineState.step.isNotBlank()) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
+            // ─── Заголовок секции серверов ───
+            item(key = "servers_header") {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "Серверы · ${visibleServers.size}",
+                            style = MaterialTheme.typography.titleMedium,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (testing) {
                             CircularProgressIndicator(
-                                modifier = Modifier.size(14.dp),
+                                modifier = Modifier
+                                    .padding(horizontal = 10.dp)
+                                    .size(18.dp),
                                 strokeWidth = 2.dp,
                             )
-                            Text(
-                                text = engineState.step,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = TurnplusColors.terminalBlue,
-                            )
-                        }
-                    }
-
-                    if (engineState is EngineState.Failed && engineState.message.isNotBlank()) {
-                        Text(
-                            text = engineState.message,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = TurnplusColors.terminalRed,
-                        )
-                    }
-
-                    Button(
-                        onClick = {
-                            if (isOn) {
-                                scope.launch {
-                                    ConnectionManager.disconnect()
-                                    TunnelService.stop(context)
-                                }
-                            } else {
-                                onVpnPermissionNeeded()
+                        } else {
+                            IconButton(
+                                onClick = { runQuickTest() },
+                                enabled = visibleServers.isNotEmpty(),
+                            ) {
+                                Icon(Icons.Outlined.Speed, contentDescription = "Проверить все")
                             }
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(52.dp),
-                        shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = if (isOn) TurnplusColors.terminalRed else TurnplusColors.terminalGreen,
-                            contentColor = Color.White,
-                        ),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.PowerSettingsNew,
-                            contentDescription = null,
-                            modifier = Modifier.size(20.dp),
-                        )
-                        Spacer(Modifier.width(8.dp))
+                        }
+                        if (autoSelecting) {
+                            CircularProgressIndicator(
+                                modifier = Modifier
+                                    .padding(horizontal = 10.dp)
+                                    .size(18.dp),
+                                strokeWidth = 2.dp,
+                            )
+                        } else {
+                            IconButton(
+                                onClick = { runAutoSelectBest() },
+                                enabled = visibleServers.isNotEmpty(),
+                            ) {
+                                Icon(Icons.Outlined.Bolt, contentDescription = "Лучший сервер")
+                            }
+                        }
+                    }
+                    serverHint?.let { msg ->
                         Text(
-                            text = if (isOn) "Отключить" else "Подключить",
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                    }
-
-                    if (stats != null || isOn) {
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            StatTile(
-                                label = "Воркеры",
-                                value = stats?.activeWorkers?.toString() ?: "—",
-                                modifier = Modifier.weight(1f),
-                            )
-                            StatTile(
-                                label = "Принято",
-                                value = stats?.let { formatMb(it.downMb) } ?: "—",
-                                modifier = Modifier.weight(1f),
-                            )
-                            StatTile(
-                                label = "Отправлено",
-                                value = stats?.let { formatMb(it.upMb) } ?: "—",
-                                modifier = Modifier.weight(1f),
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        // ─── Заголовок секции серверов ───
-        item(key = "servers_header") {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = "Серверы · ${visibleServers.size}",
-                        style = MaterialTheme.typography.titleMedium,
-                        modifier = Modifier.weight(1f),
-                    )
-                    if (testing) {
-                        CircularProgressIndicator(
-                            modifier = Modifier
-                                .padding(horizontal = 10.dp)
-                                .size(18.dp),
-                            strokeWidth = 2.dp,
-                        )
-                    } else {
-                        IconButton(
-                            onClick = { runQuickTest() },
-                            enabled = visibleServers.isNotEmpty(),
-                        ) {
-                            Icon(Icons.Outlined.Speed, contentDescription = "Проверить все")
-                        }
-                    }
-                    if (autoSelecting) {
-                        CircularProgressIndicator(
-                            modifier = Modifier
-                                .padding(horizontal = 10.dp)
-                                .size(18.dp),
-                            strokeWidth = 2.dp,
-                        )
-                    } else {
-                        IconButton(
-                            onClick = { runAutoSelectBest() },
-                            enabled = visibleServers.isNotEmpty(),
-                        ) {
-                            Icon(Icons.Outlined.Bolt, contentDescription = "Лучший сервер")
-                        }
-                    }
-                }
-                serverHint?.let { msg ->
-                    Text(
-                        text = msg,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
-        }
-
-        // ─── Пустое состояние / список серверов на Главной ───
-        if (visibleServers.isEmpty()) {
-            item(key = "servers_empty") {
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(14.dp),
-                    color = MaterialTheme.colorScheme.surface,
-                ) {
-                    Column(
-                        modifier = Modifier.padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        val modeLabel = if (mode == AppMode.WDTT) "WDTT" else "Universal"
-                        Text(
-                            text = if (allServers.isEmpty()) {
-                                "Серверов пока нет. Добавьте подписку, чтобы начать работу."
-                            } else {
-                                "Нет серверов для режима $modeLabel."
-                            },
-                            style = MaterialTheme.typography.bodyMedium,
+                            text = msg,
+                            style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
-                        OutlinedButton(onClick = onOpenSubscriptions) {
-                            Text("Перейти в Подписки")
-                        }
                     }
                 }
             }
-        } else {
-            if (manualServers.isNotEmpty()) {
-                item(key = "group:manual") { ServerGroupLabel("Ручные") }
-                items(manualServers, key = { it.id }) { entry ->
-                    CompactServerCard(
-                        entry = entry,
-                        selected = entry.id == activeSelectedId,
-                        onClick = { selectServer(entry) },
-                    )
+
+            // ─── Пустое состояние / список серверов на Главной ───
+            if (visibleServers.isEmpty()) {
+                item(key = "servers_empty") {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            val modeLabel = if (mode == AppMode.WDTT) "WDTT" else "Universal"
+                            Text(
+                                text = if (allServers.isEmpty()) {
+                                    "Серверов пока нет. Добавьте подписку, чтобы начать работу."
+                                } else {
+                                    "Нет серверов для режима $modeLabel."
+                                },
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            OutlinedButton(onClick = onOpenSubscriptions) {
+                                Text("Перейти в Подписки")
+                            }
+                        }
+                    }
+                }
+            } else {
+                if (manualServers.isNotEmpty()) {
+                    item(key = "group:manual") { ServerGroupLabel("Ручные") }
+                    items(manualServers, key = { it.id }) { entry ->
+                        CompactServerCard(
+                            entry = entry,
+                            selected = entry.id == activeSelectedId,
+                            onClick = { selectServer(entry) },
+                        )
+                    }
+                }
+                bySubscription.forEach { (subscriptionId, list) ->
+                    val title = subscriptionNames[subscriptionId]
+                        ?: "Подписка ${subscriptionId.take(8)}"
+                    item(key = "group:$subscriptionId") { ServerGroupLabel(title) }
+                    items(list, key = { it.id }) { entry ->
+                        CompactServerCard(
+                            entry = entry,
+                            selected = entry.id == activeSelectedId,
+                            onClick = { selectServer(entry) },
+                        )
+                    }
                 }
             }
-            bySubscription.forEach { (subscriptionId, list) ->
-                val title = subscriptionNames[subscriptionId]
-                    ?: "Подписка ${subscriptionId.take(8)}"
-                item(key = "group:$subscriptionId") { ServerGroupLabel(title) }
-                items(list, key = { it.id }) { entry ->
-                    CompactServerCard(
-                        entry = entry,
-                        selected = entry.id == activeSelectedId,
-                        onClick = { selectServer(entry) },
-                    )
-                }
+        }
+
+        // ─── Закреплённая внизу кнопка Подключить / Отключить ───
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(MaterialTheme.colorScheme.background)
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+        ) {
+            Button(
+                onClick = {
+                    if (isOn) {
+                        scope.launch {
+                            ConnectionManager.disconnect()
+                            TunnelService.stop(context)
+                        }
+                    } else {
+                        onVpnPermissionNeeded()
+                    }
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(54.dp),
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (isOn) TurnplusColors.terminalRed else TurnplusColors.terminalGreen,
+                    contentColor = Color.White,
+                ),
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.PowerSettingsNew,
+                    contentDescription = null,
+                    modifier = Modifier.size(20.dp),
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = if (isOn) "Отключить" else "Подключить",
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
             }
         }
     }
