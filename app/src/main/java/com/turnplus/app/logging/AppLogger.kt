@@ -64,7 +64,7 @@ object AppLogger {
         Regex("""\bq_[A-Za-z0-9]{6,}\b""")
 
     private val lock = Any()
-    private val buffer = ArrayDeque<LogEntry>()
+    private val buffer = ArrayDeque<LogEvent>()
     private val exportFormat: DateTimeFormatter =
         DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss").withZone(ZoneId.systemDefault())
 
@@ -98,14 +98,15 @@ object AppLogger {
     fun log(level: Level, source: String, message: String) {
         val sanitized = sanitize(message)
         val timestamp = System.currentTimeMillis()
-        val (entry, eventSeq) = synchronized(lock) {
+        val event = synchronized(lock) {
             val e = LogEntry(timestampMs = timestamp, level = level, source = source, message = sanitized)
             val s = ++seq
-            buffer.addLast(e)
+            val ev = LogEvent(e, s)
+            buffer.addLast(ev)
             while (buffer.size > maxEntries) buffer.removeFirst()
-            e to s
+            ev
         }
-        _events.tryEmit(LogEvent(entry, eventSeq))
+        _events.tryEmit(event)
     }
 
     fun debug(source: String, message: String) = log(Level.DEBUG, source, message)
@@ -117,7 +118,10 @@ object AppLogger {
     fun error(source: String, message: String) = log(Level.ERROR, source, message)
 
     /** Снимок буфера (новые записи вверху списка добавляются, порядок хронологический). */
-    fun entries(): List<LogEntry> = synchronized(lock) { buffer.toList() }
+    fun entries(): List<LogEntry> = synchronized(lock) { buffer.map { it.entry } }
+
+    /** Снимок событий с монотонным seq для стабильных ключей LazyColumn. */
+    fun eventsSnapshot(): List<LogEvent> = synchronized(lock) { buffer.toList() }
 
     // Очистить буфер (UI «Очистить логи»). Replay-хвост SharedFlow не откатывается.
     fun clear() = synchronized(lock) { buffer.clear() }

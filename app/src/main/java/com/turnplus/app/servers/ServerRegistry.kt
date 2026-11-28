@@ -31,6 +31,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -355,18 +356,18 @@ class ServerRegistry(context: Context) : SubscriptionUpdateListener {
     /** Все WDTT-серверы (порядок = порядок в CSV-списке). */
     fun wdttServers(): Flow<List<WdttServer>> = data.map { prefs ->
         csvIds(prefs[wdttIdsKey]).map { id -> wdttFromPrefs(prefs, id) }
-    }
+    }.flowOn(Dispatchers.IO)
 
     /** Все Universal-прокси (битые записи с неизвестным протоколом отфильтрованы). */
     fun proxyServers(): Flow<List<ProxySpec>> = data.map { prefs ->
         csvIds(prefs[proxyIdsKey]).mapNotNull { id -> proxyFromPrefs(prefs, id) }
-    }
+    }.flowOn(Dispatchers.IO)
 
     /** Единый список UI: мерж WDTT + Universal ([ServerEntry]). */
     fun servers(): Flow<List<ServerEntry>> =
         combine(wdttServers(), proxyServers()) { wdtt, proxy ->
             wdtt.map { ServerEntry.Wdtt(it) } + proxy.map { ServerEntry.Universal(it) }
-        }
+        }.flowOn(Dispatchers.IO)
 
     /** Сервер по id любого типа; null — не найден. */
     suspend fun byId(id: String): ServerEntry? {
@@ -474,35 +475,42 @@ class ServerRegistry(context: Context) : SubscriptionUpdateListener {
      * lastError= message (или имя исхода, если сообщение пусто).
      * Неизвестный id — тихо игнорируется (сервер уже удалён).
      */
-    suspend fun applyLatency(id: String, result: LatencyResult) = withContext(Dispatchers.IO) {
+    suspend fun applyLatency(id: String, result: LatencyResult) =
+        applyLatencies(mapOf(id to result))
+
+    /** Батчевая запись результатов проверки серверов одной транзакцией DataStore. */
+    suspend fun applyLatencies(results: Map<String, LatencyResult>) = withContext(Dispatchers.IO) {
+        if (results.isEmpty()) return@withContext
         dataStore.edit { prefs ->
             val now = System.currentTimeMillis()
-            val isWdtt = id in csvIds(prefs[wdttIdsKey])
-            val isProxy = !isWdtt && id in csvIds(prefs[proxyIdsKey])
-            when {
-                isWdtt -> {
-                    prefs[wdttCheckedKey(id)] = now
-                    if (result.outcome == TestOutcome.SUCCESS) {
-                        val latency = result.latencyMs
-                        if (latency != null) prefs[wdttLatencyKey(id)] = latency
-                        else prefs.remove(wdttLatencyKey(id))
-                        prefs.remove(wdttErrorKey(id))
-                    } else {
-                        prefs.remove(wdttLatencyKey(id))
-                        prefs[wdttErrorKey(id)] = result.message.ifBlank { result.outcome.name }
+            val wdttSet = csvIds(prefs[wdttIdsKey]).toHashSet()
+            val proxySet = csvIds(prefs[proxyIdsKey]).toHashSet()
+            for ((id, result) in results) {
+                when {
+                    id in wdttSet -> {
+                        prefs[wdttCheckedKey(id)] = now
+                        if (result.outcome == TestOutcome.SUCCESS) {
+                            val latency = result.latencyMs
+                            if (latency != null) prefs[wdttLatencyKey(id)] = latency
+                            else prefs.remove(wdttLatencyKey(id))
+                            prefs.remove(wdttErrorKey(id))
+                        } else {
+                            prefs.remove(wdttLatencyKey(id))
+                            prefs[wdttErrorKey(id)] = result.message.ifBlank { result.outcome.name }
+                        }
                     }
-                }
 
-                isProxy -> {
-                    prefs[proxyCheckedKey(id)] = now
-                    if (result.outcome == TestOutcome.SUCCESS) {
-                        val latency = result.latencyMs
-                        if (latency != null) prefs[proxyLatencyKey(id)] = latency
-                        else prefs.remove(proxyLatencyKey(id))
-                        prefs.remove(proxyErrorKey(id))
-                    } else {
-                        prefs.remove(proxyLatencyKey(id))
-                        prefs[proxyErrorKey(id)] = result.message.ifBlank { result.outcome.name }
+                    id in proxySet -> {
+                        prefs[proxyCheckedKey(id)] = now
+                        if (result.outcome == TestOutcome.SUCCESS) {
+                            val latency = result.latencyMs
+                            if (latency != null) prefs[proxyLatencyKey(id)] = latency
+                            else prefs.remove(proxyLatencyKey(id))
+                            prefs.remove(proxyErrorKey(id))
+                        } else {
+                            prefs.remove(proxyLatencyKey(id))
+                            prefs[proxyErrorKey(id)] = result.message.ifBlank { result.outcome.name }
+                        }
                     }
                 }
             }

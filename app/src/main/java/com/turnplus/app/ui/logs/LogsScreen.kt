@@ -39,9 +39,12 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.turnplus.app.logging.AppLogger
 import com.turnplus.app.logging.Level
 import com.turnplus.app.logging.LogEntry
+import com.turnplus.app.logging.LogEvent
 import com.turnplus.app.tunnel.ConnectionManager
 import com.turnplus.app.ui.theme.TurnplusColors
 import com.turnplus.core.engine.EngineState
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.launch
 import java.io.File
 import java.text.SimpleDateFormat
@@ -66,9 +69,12 @@ fun LogsScreen(context: Context) {
     val timeFormat = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
     val listState = rememberLazyListState()
 
-    var entries by remember { mutableStateOf(AppLogger.entries()) }
+    var events by remember { mutableStateOf(AppLogger.eventsSnapshot()) }
     LaunchedEffect(Unit) {
-        AppLogger.events.collect { entries = AppLogger.entries() }
+        AppLogger.events.conflate().collect {
+            events = AppLogger.eventsSnapshot()
+            delay(100)
+        }
     }
 
     val ui by ConnectionManager.uiState.collectAsStateWithLifecycle()
@@ -87,9 +93,10 @@ fun LogsScreen(context: Context) {
     var query by remember { mutableStateOf("") }
     var confirmClear by remember { mutableStateOf(false) }
 
-    val filtered = remember(entries, minLevel, query) {
+    val filtered = remember(events, minLevel, query) {
         val q = query.trim()
-        entries.filter { entry ->
+        events.filter { ev ->
+            val entry = ev.entry
             severity(entry.level) >= minLevel && (
                 q.isBlank() ||
                     entry.message.contains(q, ignoreCase = true) ||
@@ -132,7 +139,7 @@ fun LogsScreen(context: Context) {
                             tint = MaterialTheme.colorScheme.primary,
                         )
                     }
-                    IconButton(onClick = { if (entries.isNotEmpty()) confirmClear = true }) {
+                    IconButton(onClick = { if (events.isNotEmpty()) confirmClear = true }) {
                         Icon(
                             imageVector = Icons.Outlined.Delete,
                             contentDescription = "Очистить",
@@ -148,7 +155,8 @@ fun LogsScreen(context: Context) {
                             }
                             val clipboard =
                                 context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            val text = latest.joinToString("\n") { entry ->
+                            val text = latest.joinToString("\n") { ev ->
+                                val entry = ev.entry
                                 "[${timeFormat.format(Date(entry.timestampMs))}] " +
                                     "[${entry.source}] ${entry.level} ${entry.message}"
                             }
@@ -264,7 +272,7 @@ fun LogsScreen(context: Context) {
                                     textAlign = TextAlign.Center,
                                 )
                                 Text(
-                                    text = if (entries.isEmpty()) {
+                                    text = if (events.isEmpty()) {
                                         "Здесь будут отображаться события туннеля"
                                     } else {
                                         "По текущему фильтру записей не найдено"
@@ -283,8 +291,8 @@ fun LogsScreen(context: Context) {
                                 .padding(horizontal = 12.dp, vertical = 8.dp),
                             contentPadding = PaddingValues(bottom = 12.dp),
                         ) {
-                            items(filtered) { entry ->
-                                TerminalLogLine(entry = entry, timeFormat = timeFormat)
+                            items(filtered, key = { it.seq }) { ev ->
+                                TerminalLogLine(entry = ev.entry, timeFormat = timeFormat)
                             }
                         }
                     }
@@ -302,7 +310,7 @@ fun LogsScreen(context: Context) {
                 TextButton(
                     onClick = {
                         AppLogger.clear()
-                        entries = emptyList()
+                        events = emptyList()
                         confirmClear = false
                         scope.launch { snackbarHostState.notify("Логи очищены") }
                     },

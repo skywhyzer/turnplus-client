@@ -1,4 +1,4 @@
-# Сборка libbox.aar (sing-box) для Universal-движка TURNPLUS.
+﻿# Сборка libbox.aar (sing-box) для Universal-движка TURNPLUS.
 # Требования: Go >= 1.26, JDK 17, Android SDK + NDK, golang.org/x/mobile (gomobile).
 #
 # Сборка проверена на: Go 1.27.4, JDK Temurin 17.0.21, NDK r27c (27.2.12479018),
@@ -34,7 +34,7 @@ Push-Location $SingBoxRepo
 try {
     & go get golang.org/x/mobile@latest
     if ($LASTEXITCODE -ne 0) { throw "go get x/mobile failed" }
-    & gomobile bind "-target=android/arm64,android/arm,android/amd64" -androidapi 29 -ldflags="-s -w -checklinkname=0" -o (Join-Path $RootDir $OutAar) ./experimental/libbox
+    & gomobile bind "-target=android/arm64,android/arm,android/amd64" -androidapi 29 -tags "with_quic,with_wireguard,with_utls,with_clash_api,badlinkname,tfogo_checklinkname0" -ldflags="-s -w -checklinkname=0" -o (Join-Path $RootDir $OutAar) ./experimental/libbox
     if ($LASTEXITCODE -ne 0) { throw "gomobile bind failed ($LASTEXITCODE)" }
 } finally {
     Pop-Location

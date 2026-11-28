@@ -25,7 +25,9 @@ mkdir -p "$(dirname "$OUT_AAR")"
   cd "$SINGBOX_REPO"
   go get golang.org/x/mobile@latest
   gomobile bind -target=android/arm64,android/arm,android/amd64 \
-    -androidapi 29 -ldflags="-s -w -checklinkname=0" \
+    -androidapi 29 \
+    -tags "with_quic,with_wireguard,with_utls,with_clash_api,badlinkname,tfogo_checklinkname0" \
+    -ldflags="-s -w -checklinkname=0" \
     -o "$OUT_AAR" ./experimental/libbox
 )
 

@@ -7,6 +7,7 @@ import android.security.keystore.KeyProperties
 import android.util.Base64
 import android.util.Log
 import java.security.KeyStore
+import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -26,6 +27,10 @@ class SecureStringStore(context: Context) {
         private const val TRANSFORMATION = "AES/GCM/NoPadding"
         private const val GCM_TAG_BITS = 128
         private const val VERSION_PREFIX = "v1:"
+        private const val MAX_CACHE_ENTRIES = 512
+
+        /** Кэш расшифровки по шифротексту: убирает повторные Keystore IPC на частых чтениях DataStore. */
+        private val decryptCache = ConcurrentHashMap<String, String>()
     }
 
     private val keyStore: KeyStore by lazy {
@@ -36,14 +41,18 @@ class SecureStringStore(context: Context) {
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
         val encrypted = cipher.doFinal(value.toByteArray(Charsets.UTF_8))
-        return VERSION_PREFIX +
+        val encoded = VERSION_PREFIX +
             Base64.encodeToString(cipher.iv, Base64.NO_WRAP) +
             ":" +
             Base64.encodeToString(encrypted, Base64.NO_WRAP)
+        if (decryptCache.size > MAX_CACHE_ENTRIES) decryptCache.clear()
+        decryptCache[encoded] = value
+        return encoded
     }
 
     fun decrypt(value: String?): String? {
         if (value.isNullOrBlank() || !value.startsWith(VERSION_PREFIX)) return null
+        decryptCache[value]?.let { return it }
         val payload = value.removePrefix(VERSION_PREFIX)
         val parts = payload.split(":", limit = 2)
         if (parts.size != 2) return null
@@ -53,7 +62,10 @@ class SecureStringStore(context: Context) {
             val encrypted = Base64.decode(parts[1], Base64.NO_WRAP)
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(GCM_TAG_BITS, iv))
-            cipher.doFinal(encrypted).toString(Charsets.UTF_8)
+            val plain = cipher.doFinal(encrypted).toString(Charsets.UTF_8)
+            if (decryptCache.size > MAX_CACHE_ENTRIES) decryptCache.clear()
+            decryptCache[value] = plain
+            plain
         }.getOrNull()
     }
 

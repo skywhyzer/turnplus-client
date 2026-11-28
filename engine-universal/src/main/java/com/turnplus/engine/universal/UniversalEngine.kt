@@ -71,7 +71,8 @@ class UniversalEngine private constructor(private val appContext: Context) : Vpn
         private const val PROBE_HOST = "cp.cloudflare.com"
         private const val PROBE_PORT = 80
         private const val PROBE_PATH = "/generate_204"
-        private const val PROBE_TIMEOUT_MS = 10_000
+        private const val PROBE_TIMEOUT_MS = 6_000
+        private const val TEST_TOTAL_TIMEOUT_MS = 10_000L
         private const val STATUS_INTERVAL_NS = 1_000_000_000L
         private const val BYTES_PER_MB = 1024.0 * 1024.0
 
@@ -284,11 +285,16 @@ class UniversalEngine private constructor(private val appContext: Context) : Vpn
                 ephemeralServer = server
                 // Намеренно НЕ вызываем server.start(): без gRPC-сокета не будет
                 // конфликта с command.sock уже работающего VPN-туннеля.
-                server.startOrReloadService(probeJson, OverrideOptions())
-
-                val startedAt = System.nanoTime()
-                probeViaSocks5(socksPort)
-                val rttMs = ((System.nanoTime() - startedAt) / 1_000_000L).coerceAtLeast(1L)
+                val rttMs = withTimeoutOrNull(TEST_TOTAL_TIMEOUT_MS) {
+                    server.startOrReloadService(probeJson, OverrideOptions())
+                    val startedAt = System.nanoTime()
+                    probeViaSocks5(socksPort)
+                    ((System.nanoTime() - startedAt) / 1_000_000L).coerceAtLeast(1L)
+                } ?: return@withContext LatencyResult(
+                    TestOutcome.TIMEOUT,
+                    null,
+                    "Таймаут проверки (${TEST_TOTAL_TIMEOUT_MS / 1000} с)",
+                )
 
                 LatencyResult(
                     outcome = TestOutcome.SUCCESS,

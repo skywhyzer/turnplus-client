@@ -43,6 +43,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -110,7 +111,7 @@ object ConnectionManager {
     private const val FIELD_SEPARATOR = "\u001F"
 
     /** Параллелизм реальной проверки серверов (см. [testAll]). */
-    private const val TEST_CONCURRENCY = 4
+    private const val TEST_CONCURRENCY = 2
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
@@ -367,7 +368,7 @@ object ConnectionManager {
                 val targetId = if (mode == AppMode.WDTT) wdttId else proxyId
                 val entry = servers.firstOrNull { it.id == targetId }
                 Triple(mode, entry?.displayName.orEmpty(), entry?.latencyMs)
-            }.collect { (mode, serverName, latency) ->
+            }.distinctUntilChanged().collect { (mode, serverName, latency) ->
                 _uiState.update {
                     it.copy(
                         mode = mode,
@@ -399,7 +400,8 @@ object ConnectionManager {
             AppLogger.error(SOURCE, "Проверка не выполнена: сервер не найден (id=$serverId)")
             return null
         }
-        val result = testEntry(appContext, settings, registry, entry)
+        val result = testEntry(appContext, settings, entry)
+        registry.applyLatency(entry.id, result)
         _uiState.update { it.copy(latencyMs = result.latencyMs) }
         return result
     }
@@ -426,17 +428,19 @@ object ConnectionManager {
         val results = entries.map { entry ->
             async {
                 semaphore.withPermit {
-                    runCatching { testEntry(appContext, settings, registry, entry) }.getOrElse { e ->
+                    runCatching { testEntry(appContext, settings, entry) }.getOrElse { e ->
                         LatencyResult(
                             outcome = TestOutcome.CONFIG_ERROR,
                             latencyMs = null,
                             message = e.message ?: e.javaClass.simpleName,
-                        ).also { registry.applyLatency(entry.id, it) }
+                        )
                     }
                 }
             }
         }.awaitAll()
         val resultMap = entries.mapIndexed { index, entry -> entry.id to results[index] }.toMap()
+        // Батчем записываем результаты в DataStore одной транзакцией (без шторма рекомпозиций).
+        registry.applyLatencies(resultMap)
         // Латентность выбранного сервера — в UiState.
         val mode = settings.appMode().first()
         val selectedId = currentSelectedId(settings, mode)
@@ -450,11 +454,10 @@ object ConnectionManager {
         registry.proxyServers().first().forEach { add(ServerEntry.Universal(it)) }
     }
 
-    /** Проверка одного ServerEntry движком соответствующего типа. */
+    /** Проверка одного ServerEntry движком соответствующего типа (без записи в DataStore). */
     private suspend fun testEntry(
         context: Context,
         settings: AppSettings,
-        registry: ServerRegistry,
         entry: ServerEntry,
     ): LatencyResult {
         val appContext = context.applicationContext
@@ -476,7 +479,6 @@ object ConnectionManager {
             (engine as UniversalEngine).setTargetServer(entry.server)
         }
         val result = engine.testServer(config)
-        registry.applyLatency(entry.id, result)
         if (result.outcome == TestOutcome.SUCCESS) {
             AppLogger.info(
                 SOURCE,

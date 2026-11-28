@@ -286,6 +286,10 @@ internal object SingBoxConfigBuilder {
                     outbound.put("transport", http)
                 }
             }
+
+            "xhttp", "splithttp" -> {
+                throw IllegalArgumentException("Транспорт $transportType не поддерживается ядром sing-box")
+            }
         }
         return outbound
     }
