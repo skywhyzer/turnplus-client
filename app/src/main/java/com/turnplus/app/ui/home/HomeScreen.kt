@@ -45,6 +45,7 @@ import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -123,6 +124,19 @@ fun HomeScreen(
         EngineState.Idle, EngineState.Stopped -> "Отключено"
     }
     val isOn = engineState is EngineState.Connected || engineState is EngineState.Connecting
+
+    // Показываем переключатель режима только если есть серверы обоих типов (WDTT и Universal).
+    val hasWdtt = remember(allServers) { allServers.any { it is ServerEntry.Wdtt } }
+    val hasUniversal = remember(allServers) { allServers.any { it is ServerEntry.Universal } }
+    val showModeSwitcher = hasWdtt && hasUniversal
+
+    LaunchedEffect(hasWdtt, hasUniversal, mode) {
+        if (hasWdtt && !hasUniversal && mode != AppMode.WDTT) {
+            settings.setAppMode(AppMode.WDTT)
+        } else if (!hasWdtt && hasUniversal && mode != AppMode.UNIVERSAL) {
+            settings.setAppMode(AppMode.UNIVERSAL)
+        }
+    }
 
     // На Главной показываем серверы активного режима подключения.
     val visibleServers = remember(allServers, mode) {
@@ -217,25 +231,27 @@ fun HomeScreen(
                     }
                 }
 
-                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                    SegmentedButton(
-                        selected = mode == AppMode.WDTT,
-                        onClick = {
-                            if (mode != AppMode.WDTT) {
-                                scope.launch { settings.setAppMode(AppMode.WDTT) }
-                            }
-                        },
-                        shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
-                    ) { Text("WDTT", maxLines = 1, softWrap = false) }
-                    SegmentedButton(
-                        selected = mode == AppMode.UNIVERSAL,
-                        onClick = {
-                            if (mode != AppMode.UNIVERSAL) {
-                                scope.launch { settings.setAppMode(AppMode.UNIVERSAL) }
-                            }
-                        },
-                        shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
-                    ) { Text("Universal", maxLines = 1, softWrap = false) }
+                if (showModeSwitcher) {
+                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                        SegmentedButton(
+                            selected = mode == AppMode.WDTT,
+                            onClick = {
+                                if (mode != AppMode.WDTT) {
+                                    scope.launch { settings.setAppMode(AppMode.WDTT) }
+                                }
+                            },
+                            shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
+                        ) { Text("WDTT", maxLines = 1, softWrap = false) }
+                        SegmentedButton(
+                            selected = mode == AppMode.UNIVERSAL,
+                            onClick = {
+                                if (mode != AppMode.UNIVERSAL) {
+                                    scope.launch { settings.setAppMode(AppMode.UNIVERSAL) }
+                                }
+                            },
+                            shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
+                        ) { Text("Universal", maxLines = 1, softWrap = false) }
+                    }
                 }
             }
         }
