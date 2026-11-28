@@ -1,0 +1,22 @@
+*.iml
+.gradle
+/local.properties
+/.idea
+.DS_Store
+/build
+/captures
+.externalNativeBuild
+.cxx
+local.properties
+# Нативные бинарники собираются скриптами, не хранятся в git
+app/src/main/jniLibs/
+engine-universal/libs/
+*.aar
+!gradle/wrapper/gradle-wrapper.jar
+# Go
+wdtt-go/vendor/
+# Выходы
+*.apk
+*.aab
+release.keystore
+keystore.properties
