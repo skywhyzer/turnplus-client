@@ -1,8 +1,8 @@
-// TURNPLUS Client — UI: вкладка «Диагностика».
+// TURNPLUS Client — UI: экран «Диагностика».
 // Реальная проверка всех серверов (ConnectionManager.testAll) и список
 // результатов: исход (цвет+текст), задержка, сообщение, время проверки.
-// Кнопка блокируется на время проверки (спиннер); фиктивных данных нет —
-// до первого запуска список пуст.
+@file:OptIn(ExperimentalMaterial3Api::class)
+
 package com.turnplus.app.ui.diagnostics
 
 import android.content.Context
@@ -22,12 +22,20 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -54,7 +62,10 @@ import java.util.Date
 import java.util.Locale
 
 @Composable
-fun DiagnosticsScreen(context: Context) {
+fun DiagnosticsScreen(
+    context: Context,
+    onBack: (() -> Unit)? = null,
+) {
     val scope = rememberCoroutineScope()
     val registry = remember(context) { ServerRegistry(context) }
 
@@ -85,13 +96,36 @@ fun DiagnosticsScreen(context: Context) {
     // (порядок — как в реестре).
     val testedServers = servers.filter { results.containsKey(it.id) }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        Text("Диагностика", style = MaterialTheme.typography.titleLarge)
+    Scaffold(
+        topBar = {
+            if (onBack != null) {
+                TopAppBar(
+                    title = { Text("Диагностика") },
+                    navigationIcon = {
+                        IconButton(onClick = onBack) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
+                                contentDescription = "Назад",
+                            )
+                        }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = MaterialTheme.colorScheme.background,
+                    ),
+                )
+            }
+        },
+    ) { padding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            if (onBack == null) {
+                Text("Диагностика", style = MaterialTheme.typography.titleLarge)
+            }
 
         Button(
             onClick = { runTest() },
@@ -128,15 +162,16 @@ fun DiagnosticsScreen(context: Context) {
             )
         }
 
-        LazyColumn(
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            items(testedServers, key = { it.id }) { entry ->
-                DiagRow(
-                    entry = entry,
-                    result = results.getValue(entry.id),
-                    checkedAt = entry.lastCheckedAt,
-                )
+            LazyColumn(
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                items(testedServers, key = { it.id }) { entry ->
+                    DiagRow(
+                        entry = entry,
+                        result = results.getValue(entry.id),
+                        checkedAt = entry.lastCheckedAt,
+                    )
+                }
             }
         }
     }

@@ -10,6 +10,8 @@ import android.content.Context
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -24,7 +26,10 @@ import kotlin.math.roundToInt
 private val KNOWN_DNS = listOf("yandex", "cloudflare", "google", "operator")
 
 @Composable
-fun SettingsScreen(context: Context) {
+fun SettingsScreen(
+    context: Context,
+    onBack: (() -> Unit)? = null,
+) {
     val appSettings = remember { AppSettings(context) }
     val scope = rememberCoroutineScope()
 
@@ -52,7 +57,26 @@ fun SettingsScreen(context: Context) {
     }
     var showAppsPicker by remember { mutableStateOf(false) }
 
-    Scaffold { padding ->
+    Scaffold(
+        topBar = {
+            if (onBack != null) {
+                TopAppBar(
+                    title = { Text("Настройки") },
+                    navigationIcon = {
+                        IconButton(onClick = onBack) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
+                                contentDescription = "Назад",
+                            )
+                        }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = MaterialTheme.colorScheme.background,
+                    ),
+                )
+            }
+        },
+    ) { padding ->
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -61,7 +85,9 @@ fun SettingsScreen(context: Context) {
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text("Настройки", style = MaterialTheme.typography.headlineSmall)
+            if (onBack == null) {
+                Text("Настройки", style = MaterialTheme.typography.headlineSmall)
+            }
 
             // ——— Режим WDTT ———
             SectionCard("Режим WDTT") {
