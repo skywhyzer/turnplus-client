@@ -4,6 +4,8 @@
 package com.turnplus.app.subscription
 
 import android.content.Context
+import android.os.Build
+import android.provider.Settings
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
@@ -11,6 +13,7 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.turnplus.app.logging.AppLogger
 import com.turnplus.core.subscription.ParsedSubscription
 import com.turnplus.core.subscription.Subscription
 import com.turnplus.core.subscription.SubscriptionParseException
@@ -69,7 +72,11 @@ class SubscriptionRepository(context: Context) {
         private fun kindKey(id: String) = stringPreferencesKey("sub_kind_$id")
 
         private const val USER_AGENT = "TURNPLUS-Subscription/1.0"
+        private const val FALLBACK_UNIVERSAL_UA = "v2rayNG/1.9.16"
         private const val HTTP_TIMEOUT_SECONDS = 20L
+        private const val DEVICE_PREFS = "turnplus_device"
+        private const val KEY_FALLBACK_HWID = "fallback_hwid"
+        private const val MAX_HWID_LEN = 36
 
         private val sharedUpdateEvents = MutableSharedFlow<SubscriptionUpdateEvent>(extraBufferCapacity = 16)
         private val sharedListeners = CopyOnWriteArrayList<SubscriptionUpdateListener>()
@@ -77,6 +84,13 @@ class SubscriptionRepository(context: Context) {
 
     private val appContext = context.applicationContext
     private val dataStore = appContext.subscriptionsDataStore
+    private val deviceHwid: String by lazy { resolveDeviceHwid(appContext) }
+    private val deviceOsVersion: String by lazy {
+        sanitizeHeaderValue(Build.VERSION.RELEASE?.takeIf { it.isNotBlank() } ?: Build.VERSION.SDK_INT.toString())
+    }
+    private val deviceModel: String by lazy {
+        sanitizeHeaderValue("${Build.MANUFACTURER} ${Build.MODEL}".trim()).ifEmpty { "Android" }
+    }
 
     /** Один клиент на репозиторий; таймауты по контракту — 20 секунд. */
     private val httpClient = OkHttpClient.Builder()
@@ -261,18 +275,22 @@ class SubscriptionRepository(context: Context) {
                 throw SubscriptionParseException("Адрес подписки должен начинаться с http:// или https://")
             }
             try {
-                var body = httpGet(url)
-                // Панель TURNPLUS без параметра отдаёт HTML — повторяем с format=json.
+                var body = httpGet(url, USER_AGENT)
+                // Если панель отдала HTML (например, Remnawave при неизвестном UA
+                // или TURNPLUS-панель без ?format=json) — пробуем совместимый UA,
+                // а затем ?format=json.
                 if (isHtmlPage(body)) {
-                    if (url.contains("format=")) {
-                        throw SubscriptionParseException(
-                            "Получена HTML-страница, нужен машинный формат (format=json)"
-                        )
+                    val fallbackBody = httpGet(url, FALLBACK_UNIVERSAL_UA)
+                    body = if (!isHtmlPage(fallbackBody)) {
+                        fallbackBody
+                    } else if (!url.contains("format=")) {
+                        httpGet(withJsonFormatParam(url), USER_AGENT)
+                    } else {
+                        fallbackBody
                     }
-                    body = httpGet(withJsonFormatParam(url))
                     if (isHtmlPage(body)) {
                         throw SubscriptionParseException(
-                            "Получена HTML-страница, нужен машинный формат (format=json)"
+                            "Получена HTML-страница вместо подписки (проверьте формат ссылки)"
                         )
                     }
                 }
@@ -286,11 +304,19 @@ class SubscriptionRepository(context: Context) {
             }
         }
 
-    /** GET с фиксированным User-Agent; не-2xx — понятное исключение. */
-    private fun httpGet(url: String): String {
+    /** GET с User-Agent и HWID-заголовками (x-hwid / x-device-os / x-ver-os / x-device-model). */
+    private fun httpGet(url: String, userAgent: String): String {
+        AppLogger.debug(
+            "subs",
+            "GET подписки: ua=$userAgent, x-hwid=${deviceHwid.take(4)}…, os=Android $deviceOsVersion, model=$deviceModel",
+        )
         val request = Request.Builder()
             .url(url)
-            .header("User-Agent", USER_AGENT)
+            .header("User-Agent", userAgent)
+            .header("x-hwid", deviceHwid)
+            .header("x-device-os", "Android")
+            .header("x-ver-os", deviceOsVersion)
+            .header("x-device-model", deviceModel)
             .get()
             .build()
         httpClient.newCall(request).execute().use { response ->
@@ -307,6 +333,27 @@ class SubscriptionRepository(context: Context) {
             return body
         }
     }
+
+    /** Стабильный HWID устройства (до 36 символов): ANDROID_ID или сохранённый UUID. */
+    private fun resolveDeviceHwid(context: Context): String {
+        val androidId = Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID)
+            ?.trim()
+            ?.filter { it.isLetterOrDigit() || it == '-' || it == '_' }
+            ?.take(MAX_HWID_LEN)
+            .orEmpty()
+        if (androidId.isNotEmpty()) return androidId
+
+        val prefs = context.getSharedPreferences(DEVICE_PREFS, Context.MODE_PRIVATE)
+        val existing = prefs.getString(KEY_FALLBACK_HWID, null)?.takeIf { it.isNotBlank() }
+        if (existing != null) return existing
+        val generated = UUID.randomUUID().toString().replace("-", "").take(MAX_HWID_LEN)
+        prefs.edit().putString(KEY_FALLBACK_HWID, generated).apply()
+        return generated
+    }
+
+    /** Убирает не-ASCII и управляющие символы, чтобы OkHttp не отклонял заголовок. */
+    private fun sanitizeHeaderValue(raw: String): String =
+        raw.filter { it in '\u0020'..'\u007E' }.trim()
 
     /** Добавляет format=json к URL (через ? или &); если format уже есть — не меняет. */
     private fun withJsonFormatParam(url: String): String =
