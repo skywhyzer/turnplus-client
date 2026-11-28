@@ -447,6 +447,11 @@ object ConnectionManager {
                 EngineStartConfig.Universal(ProxyHandle(entry.server.id, entry.server.rawUri), tun)
             }
         }
+        // UniversalEngine.testServer использует targetSpec (как и start): без
+        // него движок вернёт CONFIG_ERROR — ставим перед проверкой.
+        if (entry is ServerEntry.Universal) {
+            (engine as UniversalEngine).setTargetServer(entry.server)
+        }
         val result = engine.testServer(config)
         registry.applyLatency(entry.id, result)
         if (result.outcome == TestOutcome.SUCCESS) {

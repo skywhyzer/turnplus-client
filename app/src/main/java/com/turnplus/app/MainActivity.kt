@@ -100,6 +100,23 @@ fun AppScaffold(activity: ComponentActivity) {
     // Автоподключение выполняется один раз за сессию (не на каждый поворот экрана).
     var autoConnectDone by rememberSaveable { mutableStateOf(false) }
 
+    /**
+     * Connect + подъём FGS. Сервис поднимаем, только если после connect движок
+     * действительно жив (Connected/Connecting): если пользователь успел нажать
+     * «Отключить» в гонке кликов (state Stopped), сервис не переподключит его
+     * заново. TunnelService.start не перезапускает живой движок — только
+     * уведомление, локи и watchdog.
+     */
+    suspend fun connectAndStartService() {
+        val connectResult = ConnectionManager.connect(context, activity)
+        val state = ConnectionManager.uiState.value.engineState
+        if (connectResult.isSuccess &&
+            (state is EngineState.Connected || state is EngineState.Connecting)
+        ) {
+            TunnelService.start(context)
+        }
+    }
+
     // Современный ActivityResult-флоу вместо устаревшего onActivityResult:
     // числовой код запроса (ConnectionManager.REQUEST_VPN) не нужен — ключом
     // владеет сам launcher.
@@ -107,12 +124,7 @@ fun AppScaffold(activity: ComponentActivity) {
         ActivityResultContracts.StartActivityForResult(),
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK && pendingConnect) {
-            scope.launch {
-                val connectResult = ConnectionManager.connect(context, activity)
-                // После успешного connect поднимаем FGS: уведомление/локи/watchdog
-                // (TunnelService не перезапускает живой движок).
-                if (connectResult.isSuccess) TunnelService.start(context)
-            }
+            scope.launch { connectAndStartService() }
         }
         pendingConnect = false
     }
@@ -129,8 +141,7 @@ fun AppScaffold(activity: ComponentActivity) {
                 pendingConnect = true
                 vpnPermissionLauncher.launch(prepareIntent)
             } else {
-                val connectResult = ConnectionManager.connect(context, activity)
-                if (connectResult.isSuccess) TunnelService.start(context)
+                connectAndStartService()
             }
         }
     }

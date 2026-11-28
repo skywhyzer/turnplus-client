@@ -142,10 +142,12 @@ fun HomeScreen(
         Button(
             onClick = {
                 if (isOn) {
-                    // Отключение: остановить движок и foreground-сервис.
+                    // Отключение: движок останавливаем всегда (stop идемпотентен
+                    // по контракту движка), и в любом случае гасим foreground-сервис —
+                    // STOP-ветка сервиса сама повторно вызовет disconnect, это безопасно.
                     scope.launch {
                         ConnectionManager.disconnect()
-                            .onSuccess { TunnelService.stop(context) }
+                        TunnelService.stop(context)
                     }
                 } else {
                     onVpnPermissionNeeded()
