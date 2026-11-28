@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- TURNPLUS Client — :engine-wdtt. Перенесено из qWDTT (SpaceNeuroX/proxy-turn-vk-android), GPL-3.0. Адаптация: TURNPLUS Client. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- RawTunVpnService (raw-IP режим): объявление обязательно — без
+         BIND_VPN_SERVICE + intent-filter система отклоняет
+         VpnService.Builder.establish() (см. манифест qWDTT). -->
+    <service
+        android:name=".tunnel.RawTunVpnService"
+        android:exported="false"
+        android:permission="android.permission.BIND_VPN_SERVICE">
+        <intent-filter>
+            <action android:name="android.net.VpnService" />
+        </intent-filter>
+    </service>
+
+</manifest>

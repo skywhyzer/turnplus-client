@@ -8,10 +8,10 @@
 .externalNativeBuild
 .cxx
 local.properties
-# Нативные бинарники собираются скриптами, не хранятся в git
+# Нативные бинарники WDTT собираются скриптами, не хранятся в git
 app/src/main/jniLibs/
-engine-universal/libs/
-*.aar
+# libbox.aar (sing-box) хранится в git: сборка требует gomobile+NDK+20 минут
+!engine-universal/libs/libbox.aar
 !gradle/wrapper/gradle-wrapper.jar
 # Go
 wdtt-go/vendor/

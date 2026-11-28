@@ -2,6 +2,7 @@
 // Оба режима (WDTT и Universal) реализуют единый интерфейс управления.
 package com.turnplus.core.engine
 
+import com.turnplus.core.tun.TunParams
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 

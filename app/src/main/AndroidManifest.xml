@@ -55,6 +55,16 @@
             </intent-filter>
         </service>
 
+        <!-- WireGuard-режим WDTT: VpnService из wireguard-android (GoBackend). -->
+        <service
+            android:name="com.wireguard.android.backend.GoBackend$VpnService"
+            android:exported="false"
+            android:permission="android.permission.BIND_VPN_SERVICE">
+            <intent-filter>
+                <action android:name="android.net.VpnService" />
+            </intent-filter>
+        </service>
+
         <!-- VpnService движка Universal (sing-box libbox). -->
         <service
             android:name="com.turnplus.engine.universal.UniversalVpnService"

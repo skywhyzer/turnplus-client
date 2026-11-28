@@ -1,0 +1,660 @@
+// TURNPLUS Client — оркестратор подключения: настройки -> конфиг движка -> запуск,
+// сводное UI-состояние, диагностика серверов, восстановление после рестарта.
+package com.turnplus.app.tunnel
+
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
+import android.content.SharedPreferences
+import android.content.pm.PackageManager
+import android.net.VpnService
+import android.os.Build
+import android.provider.Settings
+import com.turnplus.app.logging.AppLogger
+import com.turnplus.app.servers.ServerRegistry
+import com.turnplus.app.settings.AppSettings
+import com.turnplus.core.engine.EngineStartConfig
+import com.turnplus.core.engine.EngineState
+import com.turnplus.core.engine.EngineStats
+import com.turnplus.core.engine.LatencyResult
+import com.turnplus.core.engine.ProxyHandle
+import com.turnplus.core.engine.TestOutcome
+import com.turnplus.core.engine.VpnEngine
+import com.turnplus.core.engine.WdttConnectionMode
+import com.turnplus.core.engine.WdttParams
+import com.turnplus.core.model.AppMode
+import com.turnplus.core.model.ProxySpec
+import com.turnplus.core.model.ServerEntry
+import com.turnplus.core.model.WdttServer
+import com.turnplus.core.tun.AppFilterMode
+import com.turnplus.core.tun.TunParams
+import com.turnplus.engine.universal.UniversalEngine
+import com.turnplus.engine.wdtt.WdttEngine
+import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
+
+/**
+ * Последний успешно запущенный профиль подключения. Минимальная запись в
+ * SharedPreferences ("active_profile": mode+serverId+serverName), по которой
+ * TunnelService переподнимает туннель после убийства процесса (START_STICKY).
+ */
+data class ActiveSelection(
+    val mode: AppMode,
+    val serverId: String,
+    val serverName: String = "",
+)
+
+/**
+ * VPN-разрешение не выдано. Диалог показывает сам UI-слой
+ * (prepareIntent + ActivityResultContracts.StartActivityForResult), connect
+ * его намеренно НЕ стартует. После RESULT_OK вызывающая сторона повторяет
+ * запуск (connect или TunnelService.start) — второй вызов пройдёт дальше.
+ */
+class VpnPermissionPendingException :
+    Exception("Требуется VPN-разрешение; покажите системный диалог и повторите подключение")
+
+/**
+ * Оркестратор туннеля: читает настройки/выбор сервера, строит EngineStartConfig,
+ * запускает движок нужного режима и агрегирует состояние для UI.
+ *
+ * AppSettings/ServerRegistry — классы с context-конструктором; экземпляры
+ * создаются на вызов (лёгкие обёртки), длинных ссылок на Activity не держим.
+ *
+ * Порядок типового запуска из UI (MainActivity):
+ *  1. [prepareIntent] != null? -> показать диалог через
+ *     ActivityResultContracts.StartActivityForResult (connect сам интент
+ *     НЕ стартует — иначе он конкурировал бы с лаунчером UI);
+ *  2. после RESULT_OK — либо TunnelService.start(context) (FGS поднимет
+ *     уведомление и сам вызовет connect(context, null)), либо прямой
+ *     connect(context, activity) — сервис затем подхватит уже работающий
+ *     движок, не перезапуская его.
+ */
+object ConnectionManager {
+
+    /** Сводное состояние для UI: режим, движок, сервер, латентность, статистика. */
+    data class UiState(
+        val mode: AppMode,
+        val engineState: EngineState,
+        val selectedServerName: String,
+        val latencyMs: Long?,
+        val stats: EngineStats?,
+    )
+
+    private const val SOURCE = "ConnectionManager"
+
+    // --- Транспортные пакеты: их трафик (TURN/вызовы VK) всегда идёт МИМО VPN. ---
+    private const val VK_MAIN_PACKAGE = "com.vkontakte.android"
+    private const val VK_CALLS_PACKAGE = "com.vk.calls"
+
+    // --- Хранилище активного профиля (минимум для рестарта TunnelService). ---
+    private const val PREFS_NAME = "turnplus_tunnel"
+    private const val KEY_ACTIVE_PROFILE = "active_profile"
+    private const val FIELD_SEPARATOR = "\u001F"
+
+    /** Параллелизм реальной проверки серверов (см. [testAll]). */
+    private const val TEST_CONCURRENCY = 4
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    /** Сериализация запуска: параллельные connect() не должны гонять движки. */
+    private val connectMutex = Mutex()
+
+    private val _uiState = MutableStateFlow(
+        UiState(
+            mode = AppMode.WDTT,
+            engineState = EngineState.Idle,
+            selectedServerName = "",
+            latencyMs = null,
+            stats = null,
+        ),
+    )
+
+    /** Единое состояние для UI-слоя (обновляется движками, выбором и настройками). */
+    val uiState: StateFlow<UiState> = _uiState.asStateFlow()
+
+    /** Движок текущего (последнего) подключения; null до первого connect. */
+    @Volatile
+    private var activeEngine: VpnEngine? = null
+
+    /** appContext последнего connect — для очистки active_profile в disconnect(). */
+    @Volatile
+    private var lastAppContext: Context? = null
+
+    private var stateJob: Job? = null
+    private var statsJob: Job? = null
+    private var modeFlowJob: Job? = null
+
+    /** Лог-коллекторы: по одной подписке на движок, живут весь процесс. */
+    private val logCollectorJobs = ConcurrentHashMap<VpnEngine, Job>()
+
+    // ------------------------------------------------------------------
+    // VPN-разрешение
+    // ------------------------------------------------------------------
+
+    /** Intent системного VPN-диалога или null, если разрешение уже выдано. */
+    fun prepareIntent(context: Context): Intent? = VpnPermissionContract.prepareIntent(context)
+
+    // ------------------------------------------------------------------
+    // Подключение
+    // ------------------------------------------------------------------
+
+    /**
+     * Запуск туннеля по текущим настройкам.
+     *
+     * a) читает режим и выбранный сервер (AppSettings/ServerRegistry);
+     * b) разрешение VPN: если prepare() вернул intent — отказ с диагностикой
+     *    ([VpnPermissionPendingException] при activity != null), сам диалог
+     *    НЕ показываем — это делает UI (ActivityResultContracts по
+     *    prepareIntent); после RESULT_OK вызов повторяется и проходит;
+     * c) строит EngineStartConfig (WDTT — toParams из wdttOverrideParams() с
+     *    globalVkHashes-fallback; Universal — ProxyHandle + TunParams с
+     *    вмерженными транспортными пакетами);
+     * d) движок по режиму + подготовка (WdttEngine.tunParams / UniversalEngine
+     *    .setTargetServer); e) лог-коллектор -> AppLogger; f) start + подписки.
+     *
+     * @param override явный выбор сервера (extras сервиса / восстановление);
+     *   null — текущий выбранный сервер из AppSettings.
+     */
+    suspend fun connect(
+        context: Context,
+        activity: Activity? = null,
+        override: ActiveSelection? = null,
+    ): Result<Unit> = connectMutex.withLock {
+        val appContext = context.applicationContext
+        val settings = AppSettings(appContext)
+        val registry = ServerRegistry(appContext)
+        lastAppContext = appContext
+        ensureModeCollector(appContext)
+
+        // a) режим и выбранный сервер.
+        val mode = override?.mode ?: settings.appMode().first()
+        val serverId = override?.serverId ?: currentSelectedId(settings, mode)
+        _uiState.update { it.copy(mode = mode) }
+        if (serverId.isBlank()) {
+            AppLogger.warn(SOURCE, "Подключение отклонено: сервер не выбран")
+            return@withLock Result.failure(IllegalStateException("Сервер не выбран"))
+        }
+        val entry = registry.byId(serverId)
+        if (entry == null) {
+            AppLogger.error(SOURCE, "Подключение отклонено: сервер не найден (id=$serverId)")
+            return@withLock Result.failure(IllegalStateException("Сервер не найден"))
+        }
+
+        // b) разрешение VPN: сам диалог НЕ показываем (его показывает UI через
+        // ActivityResultContracts по prepareIntent); здесь только отказ.
+        val vpnIntent = VpnService.prepare(appContext)
+        if (vpnIntent != null) {
+            if (activity != null) {
+                AppLogger.warn(SOURCE, "connect: VPN-разрешение не выдано — UI должен показать системный диалог")
+                return@withLock Result.failure(VpnPermissionPendingException())
+            }
+            return@withLock Result.failure(IllegalStateException("Требуется разрешение VPN"))
+        }
+
+        // c) конфиг запуска по режиму.
+        var universalSpec: ProxySpec? = null
+        val config: EngineStartConfig = when (mode) {
+            AppMode.WDTT -> {
+                val wdtt = entry as? ServerEntry.Wdtt
+                    ?: return@withLock Result.failure(
+                        IllegalStateException("Сервер «${entry.displayName}» не является WDTT-сервером"),
+                    )
+                EngineStartConfig.Wdtt(buildWdttParams(appContext, settings, wdtt.server))
+            }
+
+            AppMode.UNIVERSAL -> {
+                val proxy = entry as? ServerEntry.Universal
+                    ?: return@withLock Result.failure(
+                        IllegalStateException("Сервер «${entry.displayName}» не является прокси Universal"),
+                    )
+                universalSpec = proxy.server
+                val tun = mergeTransport(appContext, settings.tunParams())
+                EngineStartConfig.Universal(ProxyHandle(proxy.server.id, proxy.server.rawUri), tun)
+            }
+        }
+
+        // d) движок по режиму + обязательная подготовка перед start().
+        val engine = engineFor(mode, appContext)
+        when (mode) {
+            AppMode.WDTT -> {
+                (engine as WdttEngine).tunParams = settings.tunParams()
+                // captchaBridge не трогаем: его ставит UI-слой (NoOp по умолчанию).
+            }
+
+            AppMode.UNIVERSAL -> {
+                val spec = universalSpec
+                    ?: return@withLock Result.failure(
+                        IllegalStateException("UniversalEngine требует ProxySpec перед start"),
+                    )
+                (engine as UniversalEngine).setTargetServer(spec)
+            }
+        }
+
+        // e) события движка -> AppLogger (уровень по isError; секреты маскирует движок).
+        ensureLogCollector(engine, mode)
+
+        // f) запуск + подписки состояния.
+        val startResult = engine.start(config)
+        if (startResult.isFailure) {
+            val err = startResult.exceptionOrNull()?.message ?: "unknown"
+            AppLogger.error(SOURCE, "Движок не запустился: $err")
+            return@withLock startResult
+        }
+        activeEngine = engine
+        saveActiveSelection(appContext, ActiveSelection(mode, entry.id, entry.displayName))
+        subscribeEngine(engine)
+        _uiState.update {
+            it.copy(
+                mode = mode,
+                selectedServerName = entry.displayName,
+                latencyMs = entry.latencyMs,
+            )
+        }
+        AppLogger.info(
+            SOURCE,
+            "Туннель запущен: режим=${mode.name}, сервер=${entry.displayName}",
+        )
+        Result.success(Unit)
+    }
+
+    /** Остановка активного туннеля. Безопасна при отсутствии подключения. */
+    suspend fun disconnect(): Result<Unit> {
+        val engine = activeEngine
+        if (engine == null) {
+            AppLogger.info(SOURCE, "Туннель не активен — stop не требуется")
+            return Result.success(Unit)
+        }
+        val result = engine.stop()
+        if (result.isFailure) {
+            val err = result.exceptionOrNull()?.message ?: "unknown"
+            AppLogger.error(SOURCE, "Ошибка остановки туннеля: $err")
+        } else {
+            AppLogger.info(SOURCE, "Туннель остановлен")
+        }
+        // Явное отключение убирает профиль восстановления: рестарты системы
+        // больше не поднимают туннель, пока пользователь не попросит снова.
+        lastAppContext?.let { clearActiveSelection(it) }
+        return result
+    }
+
+    /** Движок текущего режима (по AppSettings); подписывает лог-коллектор. */
+    suspend fun currentEngine(context: Context): VpnEngine? {
+        val appContext = context.applicationContext
+        val mode = AppSettings(appContext).appMode().first()
+        val engine = engineFor(mode, appContext)
+        ensureLogCollector(engine, mode)
+        ensureModeCollector(appContext)
+        return engine
+    }
+
+    /** Снимок активного движка (для FGS/watchdog), без suspend. */
+    fun activeEngineSnapshot(): VpnEngine? = activeEngine
+
+    // ------------------------------------------------------------------
+    // Подписки (движки -> UiState; логи -> AppLogger)
+    // ------------------------------------------------------------------
+
+    /** state/stats активного движка -> UiState; подписка перезапускается на connect. */
+    private fun subscribeEngine(engine: VpnEngine) {
+        stateJob?.cancel()
+        statsJob?.cancel()
+        stateJob = scope.launch {
+            engine.state.collect { state ->
+                _uiState.update { it.copy(engineState = state) }
+            }
+        }
+        statsJob = scope.launch {
+            engine.stats.collect { stats ->
+                _uiState.update { it.copy(stats = stats) }
+            }
+        }
+    }
+
+    /** События движка -> AppLogger; одна подписка на движок на весь процесс. */
+    private fun ensureLogCollector(engine: VpnEngine, mode: AppMode) {
+        if (logCollectorJobs.containsKey(engine)) return
+        val source = if (mode == AppMode.WDTT) "WDTT" else "Universal"
+        val job = scope.launch {
+            engine.logEvents.collect { event ->
+                if (event.isError) {
+                    AppLogger.error(source, event.message)
+                } else {
+                    AppLogger.info(source, event.message)
+                }
+            }
+        }
+        // Гонка двух одновременных подписок: побеждает первая.
+        val existing = logCollectorJobs.putIfAbsent(engine, job)
+        if (existing != null) job.cancel()
+    }
+
+    /** Режим из настроек -> UiState (один коллектор на процесс). */
+    private fun ensureModeCollector(context: Context) {
+        if (modeFlowJob != null) return
+        val settings = AppSettings(context.applicationContext)
+        modeFlowJob = scope.launch {
+            settings.appMode().collect { mode ->
+                _uiState.update { it.copy(mode = mode) }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Диагностика серверов
+    // ------------------------------------------------------------------
+
+    /** Проверка выбранного сервера текущего режима; null — сервер не выбран/не найден. */
+    suspend fun testSelected(context: Context): LatencyResult? {
+        val appContext = context.applicationContext
+        val settings = AppSettings(appContext)
+        val registry = ServerRegistry(appContext)
+        val mode = settings.appMode().first()
+        val serverId = currentSelectedId(settings, mode)
+        if (serverId.isBlank()) {
+            AppLogger.warn(SOURCE, "Проверка не выполнена: сервер не выбран")
+            return null
+        }
+        val entry = registry.byId(serverId)
+        if (entry == null) {
+            AppLogger.error(SOURCE, "Проверка не выполнена: сервер не найден (id=$serverId)")
+            return null
+        }
+        val result = testEntry(appContext, settings, registry, entry)
+        _uiState.update { it.copy(latencyMs = result.latencyMs) }
+        return result
+    }
+
+    /**
+     * Реальная проверка ВСЕХ серверов обоих реестров параллельно
+     * (Semaphore [TEST_CONCURRENCY]). Каждый результат пишется в
+     * ServerRegistry.applyLatency и AppLogger. Возвращает map id -> LatencyResult.
+     */
+    suspend fun testAll(context: Context): Map<String, LatencyResult> = coroutineScope {
+        val appContext = context.applicationContext
+        val settings = AppSettings(appContext)
+        val registry = ServerRegistry(appContext)
+        val entries = allEntries(registry)
+        if (entries.isEmpty()) {
+            AppLogger.info(SOURCE, "Проверка серверов: список пуст")
+            return@coroutineScope emptyMap()
+        }
+        AppLogger.info(
+            SOURCE,
+            "Проверка серверов: ${entries.size} шт., параллелизм=$TEST_CONCURRENCY",
+        )
+        val semaphore = Semaphore(TEST_CONCURRENCY)
+        val results = entries.map { entry ->
+            async {
+                semaphore.withPermit {
+                    runCatching { testEntry(appContext, settings, registry, entry) }.getOrElse { e ->
+                        LatencyResult(
+                            outcome = TestOutcome.CONFIG_ERROR,
+                            latencyMs = null,
+                            message = e.message ?: e.javaClass.simpleName,
+                        ).also { registry.applyLatency(entry.id, it) }
+                    }
+                }
+            }
+        }.awaitAll()
+        val resultMap = entries.mapIndexed { index, entry -> entry.id to results[index] }.toMap()
+        // Латентность выбранного сервера — в UiState.
+        val mode = settings.appMode().first()
+        val selectedId = currentSelectedId(settings, mode)
+        resultMap[selectedId]?.let { res -> _uiState.update { it.copy(latencyMs = res.latencyMs) } }
+        resultMap
+    }
+
+    /** Все ServerEntry обоих типов (WDTT + Universal) из реестра. */
+    private suspend fun allEntries(registry: ServerRegistry): List<ServerEntry> = buildList {
+        registry.wdttServers().first().forEach { add(ServerEntry.Wdtt(it)) }
+        registry.proxyServers().first().forEach { add(ServerEntry.Universal(it)) }
+    }
+
+    /** Проверка одного ServerEntry движком соответствующего типа. */
+    private suspend fun testEntry(
+        context: Context,
+        settings: AppSettings,
+        registry: ServerRegistry,
+        entry: ServerEntry,
+    ): LatencyResult {
+        val appContext = context.applicationContext
+        val mode = if (entry is ServerEntry.Wdtt) AppMode.WDTT else AppMode.UNIVERSAL
+        val engine = engineFor(mode, appContext)
+        ensureLogCollector(engine, mode)
+        val config: EngineStartConfig = when (entry) {
+            is ServerEntry.Wdtt ->
+                EngineStartConfig.Wdtt(buildWdttParams(appContext, settings, entry.server))
+
+            is ServerEntry.Universal -> {
+                val tun = mergeTransport(appContext, settings.tunParams())
+                EngineStartConfig.Universal(ProxyHandle(entry.server.id, entry.server.rawUri), tun)
+            }
+        }
+        val result = engine.testServer(config)
+        registry.applyLatency(entry.id, result)
+        if (result.outcome == TestOutcome.SUCCESS) {
+            AppLogger.info(
+                SOURCE,
+                "Проверка «${entry.displayName}»: OK${result.latencyMs?.let { " · $it мс" } ?: ""}",
+            )
+        } else {
+            AppLogger.warn(
+                SOURCE,
+                "Проверка «${entry.displayName}»: ${result.outcome.name}" +
+                    (result.message.takeIf { it.isNotBlank() }?.let { " · $it" } ?: ""),
+            )
+        }
+        return result
+    }
+
+    /**
+     * Автовыбор: сервер с минимальным успешным latencyMs в текущем режиме
+     * (null — проверенных серверов нет). Выбор фиксируется и в AppSettings
+     * (setSelectedWdttServerId/setSelectedProxyServerId), и в ActiveSelection
+     * (рестарт-профиль для TunnelService).
+     */
+    suspend fun autoSelectBest(context: Context): String? {
+        val appContext = context.applicationContext
+        val settings = AppSettings(appContext)
+        val registry = ServerRegistry(appContext)
+        val mode = settings.appMode().first()
+        val servers: List<ServerEntry> = when (mode) {
+            AppMode.WDTT -> registry.wdttServers().first().map { ServerEntry.Wdtt(it) }
+            AppMode.UNIVERSAL -> registry.proxyServers().first().map { ServerEntry.Universal(it) }
+        }
+        val best = servers
+            .filter { it.latencyMs != null }
+            .minByOrNull { it.latencyMs!! }
+        if (best == null) {
+            AppLogger.info(SOURCE, "Автовыбор: нет проверенных серверов")
+            return null
+        }
+        when (mode) {
+            AppMode.WDTT -> settings.setSelectedWdttServerId(best.id)
+            AppMode.UNIVERSAL -> settings.setSelectedProxyServerId(best.id)
+        }
+        saveActiveSelection(appContext, ActiveSelection(mode, best.id, best.displayName))
+        _uiState.update { it.copy(selectedServerName = best.displayName, latencyMs = best.latencyMs) }
+        AppLogger.info(SOURCE, "Автовыбор: «${best.displayName}» (${best.latencyMs} мс)")
+        return best.id
+    }
+
+    // ------------------------------------------------------------------
+    // Восстановление после рестарта системы
+    // ------------------------------------------------------------------
+
+    /**
+     * Заглушка-контракт boot-восстановления: если включён autoConnect и есть
+     * сохранённый профиль — поднять TunnelService, который сам переподключит
+     * движок по ActiveSelection. Вызывается BOOT-приёмником (манифест —
+     * вне скоупа tunnel/).
+     */
+    suspend fun onBootRestore(context: Context) {
+        val appContext = context.applicationContext
+        val autoConnect = AppSettings(appContext).autoConnect().first()
+        val saved = readActiveSelection(appContext)
+        AppLogger.info(
+            SOURCE,
+            "Восстановление после загрузки: autoConnect=$autoConnect, профиль=${saved?.serverName ?: "нет"}",
+        )
+        if (!autoConnect || saved == null) return
+        TunnelService.start(appContext, saved)
+    }
+
+    // ------------------------------------------------------------------
+    // ActiveSelection: SharedPreferences-минимум "active_profile"
+    // ------------------------------------------------------------------
+
+    /** Записать активный профиль (санитизация разделителя в имени). */
+    fun saveActiveSelection(context: Context, selection: ActiveSelection) {
+        val safeName = selection.serverName.replace(FIELD_SEPARATOR, " ")
+        prefs(context).edit()
+            .putString(
+                KEY_ACTIVE_PROFILE,
+                selection.mode.name + FIELD_SEPARATOR + selection.serverId + FIELD_SEPARATOR + safeName,
+            )
+            .apply()
+    }
+
+    /** Прочитать активный профиль; null — не было успешного подключения. */
+    fun readActiveSelection(context: Context): ActiveSelection? {
+        val raw = prefs(context).getString(KEY_ACTIVE_PROFILE, null) ?: return null
+        val parts = raw.split(FIELD_SEPARATOR)
+        if (parts.size < 2) return null
+        val mode = runCatching { AppMode.valueOf(parts[0]) }.getOrNull() ?: return null
+        return ActiveSelection(
+            mode = mode,
+            serverId = parts[1],
+            serverName = parts.getOrElse(2) { "" },
+        )
+    }
+
+    /** Убрать профиль восстановления (после явного disconnect). */
+    fun clearActiveSelection(context: Context) {
+        prefs(context).edit().remove(KEY_ACTIVE_PROFILE).apply()
+    }
+
+    private fun prefs(context: Context): SharedPreferences =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    // ------------------------------------------------------------------
+    // Внутренние помощники
+    // ------------------------------------------------------------------
+
+    /** Движок по режиму (обе реализации — синглтоны по context). */
+    private fun engineFor(mode: AppMode, context: Context): VpnEngine = when (mode) {
+        AppMode.WDTT -> WdttEngine.getInstance(context)
+        AppMode.UNIVERSAL -> UniversalEngine.getInstance(context)
+    }
+
+    /** id выбранного сервера по режиму (AppSettings). */
+    private suspend fun currentSelectedId(settings: AppSettings, mode: AppMode): String = when (mode) {
+        AppMode.WDTT -> settings.selectedWdttServerId().first()
+        AppMode.UNIVERSAL -> settings.selectedProxyServerId().first()
+    }
+
+    /**
+     * WdttParams из модели сервера: deviceId=ANDROID_ID; параметры соединения —
+     * из AppSettings.wdttOverrideParams() (connectionMode/obfs/noDtls/transport/
+     * DNS/anonPath/captcha/vkAuthMode). vkHashes: пустые у сервера => глобальные
+     * хеши настроек (AppSettings.globalVkHashes).
+     */
+    private suspend fun buildWdttParams(
+        context: Context,
+        settings: AppSettings,
+        server: WdttServer,
+    ): WdttParams {
+        val vkHashes = server.vkHashes.ifBlank { settings.globalVkHashes().first() }
+        val override = settings.wdttOverrideParams()
+        return server.toParams(
+            deviceId = deviceId(context),
+            mode = override.connectionMode,
+            obfsMode = override.obfsMode,
+            noDtls = override.noDtls,
+            turnTransport = override.turnTransport,
+            turnHosts = override.turnHosts,
+            goDns = override.goDns,
+            vkAuthMode = override.vkAuthMode,
+            vkAnonPath = override.vkAnonPath,
+            captchaMode = override.captchaMode,
+        ).copy(vkHashes = vkHashes)
+    }
+
+    /**
+     * "vpn"/"rawtun"/"socks" -> WdttConnectionMode (нормализация как в qWDTT).
+     * Fallback-утилита: основной путь берёт типизированный connectionMode из
+     * AppSettings.wdttOverrideParams().
+     */
+    fun parseConnectionMode(value: String): WdttConnectionMode = when (value.trim().lowercase()) {
+        "rawtun", "raw", "raw_tunnel", "raw-tunnel" -> WdttConnectionMode.RAW_TUNNEL
+        "socks" -> WdttConnectionMode.SOCKS
+        else -> WdttConnectionMode.VPN
+    }
+
+    /** Стабильный ID устройства (ANDROID_ID; "unknown" — последний fallback). */
+    fun deviceId(context: Context): String =
+        Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID)
+            ?.takeIf { it.isNotBlank() }
+            ?: "unknown"
+
+    /**
+     * Фильтр по факту установки (приём qWDTT applyAppFilters): Builder движка
+     * падает на пакетах, которых нет на устройстве.
+     */
+    fun installedPackages(context: Context, packages: Set<String>): Set<String> {
+        val pm = context.packageManager
+        return packages.filterTo(LinkedHashSet()) { pkg ->
+            runCatching {
+                if (Build.VERSION.SDK_INT >= 33) {
+                    pm.getPackageInfo(pkg, PackageManager.PackageInfoFlags.of(0L))
+                } else {
+                    @Suppress("DEPRECATION")
+                    pm.getPackageInfo(pkg, 0)
+                }
+            }.isSuccess
+        }
+    }
+
+    /**
+     * Транспортные пакеты: само приложение + клиенты VK. Их трафик должен
+     * идти МИМО VPN (иначе петля: WDTT-транспорт поверх собственного туннеля).
+     */
+    fun transportPackages(context: Context): Set<String> =
+        installedPackages(
+            context,
+            setOf(context.packageName, VK_MAIN_PACKAGE, VK_CALLS_PACKAGE),
+        )
+
+    /**
+     * Встраивает транспортные пакеты в TunParams по правилам qWDTT
+     * applyAppFilters: BLACKLIST — исключить их из туннеля вместе с выбором
+     * пользователя; WHITELIST — только выбранные, транспорт всегда мимо.
+     * Движок WDTT (RawTunVpnService) делает ту же дедупликацию сам —
+     * повторное вложение безопасно и для UniversalEngine.
+     */
+    private fun mergeTransport(context: Context, tun: TunParams): TunParams {
+        val transport = transportPackages(context)
+        if (transport.isEmpty()) return tun
+        return when (tun.appFilterMode) {
+            AppFilterMode.BLACKLIST -> tun.copy(appPackages = tun.appPackages + transport)
+            AppFilterMode.WHITELIST -> tun.copy(appPackages = tun.appPackages - transport)
+        }
+    }
+}
