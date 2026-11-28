@@ -8,6 +8,7 @@ import com.turnplus.app.servers.ServerRegistry
 import com.turnplus.app.settings.AppSettings
 import com.turnplus.app.subscription.SubscriptionRepository
 import com.turnplus.app.subscription.SubscriptionsAutoUpdater
+import com.turnplus.app.tunnel.ConnectionManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -38,7 +39,7 @@ class TurnplusApplication : Application() {
         registry = ServerRegistry(this)
         subscriptions = SubscriptionRepository(this)
 
-        // Подписка обновлена (сеть+разбор успешны) → применяем серверы.
+        // Подписка обновлена (сеть+разбор успешны) → применяем серверы; удалена → чистим.
         subscriptions.addListener(object :
             com.turnplus.app.subscription.SubscriptionUpdateListener {
             override suspend fun onSubscriptionUpdated(
@@ -51,7 +52,15 @@ class TurnplusApplication : Application() {
                     "Подписка «${parsed.name}» обновлена: серверов ${parsed.servers.size}",
                 )
             }
+
+            override suspend fun onSubscriptionRemoved(subscriptionId: String) {
+                registry.removeBySubscription(subscriptionId)
+                AppLogger.info("subs", "Серверы удалённой подписки $subscriptionId очищены")
+            }
         })
+
+        // Синхронизация UiState (режим + выбранный сервер) с DataStore при старте.
+        ConnectionManager.observeSettings(this)
 
         // Автообновление подписок: интервал из настроек (0 — выключено).
         appScope.launch {

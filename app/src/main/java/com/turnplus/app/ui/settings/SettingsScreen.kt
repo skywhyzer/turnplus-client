@@ -29,23 +29,23 @@ fun SettingsScreen(context: Context) {
     val scope = rememberCoroutineScope()
 
     // Чтение: все настройки как состояние из флоу.
-    val connectionMode by appSettings.connectionModeFlow.collectAsState(initial = "")
-    val obfs by appSettings.obfsFlow.collectAsState(initial = "")
-    val noDtls by appSettings.noDtlsFlow.collectAsState(initial = "")
-    val turnTransport by appSettings.turnTransportFlow.collectAsState(initial = "")
-    val turnHosts by appSettings.turnHostsFlow.collectAsState(initial = "")
-    val goDns by appSettings.goDnsFlow.collectAsState(initial = "")
-    val globalVkHashes by appSettings.globalVkHashesFlow.collectAsState(initial = "")
-    val vkAnonPath by appSettings.vkAnonPathFlow.collectAsState(initial = "")
-    val appFilterMode by appSettings.appFilterModeFlow.collectAsState(initial = "")
-    val appPackages by appSettings.appPackagesFlow.collectAsState(initial = "")
-    val bypassRules by appSettings.bypassRulesFlow.collectAsState(initial = "")
-    val bypassAutoRefresh by appSettings.bypassAutoRefreshFlow.collectAsState(initial = false)
-    val autoRefreshHours by appSettings.subscriptionsAutoRefreshHoursFlow.collectAsState(initial = -1)
-    val autoConnect by appSettings.autoConnectFlow.collectAsState(initial = false)
-    val autoSelectBest by appSettings.autoSelectBestFlow.collectAsState(initial = false)
-    val logMaxEntries by appSettings.logMaxEntriesFlow.collectAsState(initial = 0)
-    val detailedLogs by appSettings.detailedLogsFlow.collectAsState(initial = false)
+    val connectionMode by remember(appSettings) { appSettings.connectionMode() }.collectAsState(initial = "")
+    val obfs by remember(appSettings) { appSettings.obfsMode() }.collectAsState(initial = "")
+    val noDtls by remember(appSettings) { appSettings.noDtls() }.collectAsState(initial = false)
+    val turnTransport by remember(appSettings) { appSettings.turnTransport() }.collectAsState(initial = "")
+    val turnHosts by remember(appSettings) { appSettings.turnHosts() }.collectAsState(initial = "")
+    val goDns by remember(appSettings) { appSettings.goDnsPreset() }.collectAsState(initial = "")
+    val globalVkHashes by remember(appSettings) { appSettings.globalVkHashes() }.collectAsState(initial = "")
+    val vkAnonPath by remember(appSettings) { appSettings.vkAnonPath() }.collectAsState(initial = "")
+    val appFilterMode by remember(appSettings) { appSettings.appFilterMode() }.collectAsState(initial = "")
+    val appPackages by remember(appSettings) { appSettings.appPackages() }.collectAsState(initial = "")
+    val bypassRules by remember(appSettings) { appSettings.bypassRules() }.collectAsState(initial = "")
+    val bypassAutoRefresh by remember(appSettings) { appSettings.bypassAutoRefresh() }.collectAsState(initial = false)
+    val autoRefreshHours by remember(appSettings) { appSettings.subscriptionsAutoRefreshHours() }.collectAsState(initial = -1)
+    val autoConnect by remember(appSettings) { appSettings.autoConnect() }.collectAsState(initial = false)
+    val autoSelectBest by remember(appSettings) { appSettings.autoSelectBest() }.collectAsState(initial = false)
+    val logMaxEntries by remember(appSettings) { appSettings.logMaxEntries() }.collectAsState(initial = 0)
+    val detailedLogs by remember(appSettings) { appSettings.detailedLogs() }.collectAsState(initial = false)
 
     val selectedAppCount = remember(appPackages) {
         appPackages.split(',').count { it.isNotBlank() }
@@ -77,13 +77,13 @@ fun SettingsScreen(context: Context) {
                     subtitle = "Тип медиа-трафика для маскировки",
                     options = listOf("audio" to "Audio", "video" to "Video"),
                     selected = obfs,
-                ) { value -> appSettings.setObfs(value) }
+                ) { value -> appSettings.setObfsMode(value) }
 
                 SwitchRow(
                     title = "Без DTLS",
                     subtitle = "Прямой режим, без DTLS-рукопожатия",
-                    checked = noDtls == "true",
-                ) { checked -> appSettings.setNoDtls(if (checked) "true" else "false") }
+                    checked = noDtls,
+                ) { checked -> appSettings.setNoDtls(checked) }
 
                 ChoiceRow(
                     label = "Транспорт TURN",
@@ -97,7 +97,7 @@ fun SettingsScreen(context: Context) {
                     placeholder = "хосты TURN, через запятую",
                 ) { value -> appSettings.setTurnHosts(value) }
 
-                DnsRow(current = goDns) { value -> appSettings.setGoDns(value) }
+                DnsRow(current = goDns) { value -> appSettings.setGoDnsPreset(value) }
 
                 SettingsTextField(
                     label = "VK-хеши (глобальные)",
@@ -367,9 +367,9 @@ private fun DnsRow(current: String, onSet: suspend (String) -> Unit) {
 private fun SettingsTextField(
     label: String,
     value: String,
-    onCommit: suspend (String) -> Unit,
     placeholder: String = "",
     multiline: Boolean = false,
+    onCommit: suspend (String) -> Unit,
 ) {
     var text by remember { mutableStateOf(value) }
     var edited by remember { mutableStateOf(false) }

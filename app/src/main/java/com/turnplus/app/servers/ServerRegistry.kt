@@ -159,15 +159,15 @@ class ServerRegistry(context: Context) : SubscriptionUpdateListener {
         val plainProxySecret = mutableListOf<Pair<Preferences.Key<String>, String>>()
         for (id in csvIds(prefs[wdttIdsKey])) {
             (prefs[wdttPassKey(id)])?.let { v ->
-                if (v.isNotBlank() && !v.startsWith(SECURE_PREFIX)) plainWdttPass.add(wdttPassKey(id) to v)
+                if (v.isNotBlank() && !v.startsWith(SECURE_PREFIX)) plainWdttPass.add(kotlin.Pair(wdttPassKey(id), v))
             }
             (prefs[wdttDkKey(id)])?.let { v ->
-                if (v.isNotBlank() && !v.startsWith(SECURE_PREFIX)) plainWdttDk.add(wdttDkKey(id) to v)
+                if (v.isNotBlank() && !v.startsWith(SECURE_PREFIX)) plainWdttDk.add(kotlin.Pair(wdttDkKey(id), v))
             }
         }
         for (id in csvIds(prefs[proxyIdsKey])) {
             (prefs[proxySecretKey(id)])?.let { v ->
-                if (v.isNotBlank() && !v.startsWith(SECURE_PREFIX)) plainProxySecret.add(proxySecretKey(id) to v)
+                if (v.isNotBlank() && !v.startsWith(SECURE_PREFIX)) plainProxySecret.add(kotlin.Pair(proxySecretKey(id), v))
             }
         }
         if (plainWdttPass.isEmpty() && plainWdttDk.isEmpty() && plainProxySecret.isEmpty()) return
@@ -568,6 +568,22 @@ class ServerRegistry(context: Context) : SubscriptionUpdateListener {
                 prefs[proxyIdsKey] = proxyFinal.joinToString(",")
             }
         }
+
+    /** Удаляет все серверы, принадлежащие подписке [subscriptionId] (ручные не трогаем). */
+    suspend fun removeBySubscription(subscriptionId: String) = withContext(Dispatchers.IO) {
+        dataStore.edit { prefs ->
+            val wdttIds = csvIds(prefs[wdttIdsKey])
+            val proxyIds = csvIds(prefs[proxyIdsKey])
+            val oldWdtt = wdttIds.filter { prefs[wdttSubKey(it)] == subscriptionId }
+            val oldProxy = proxyIds.filter { prefs[proxySubKey(it)] == subscriptionId }
+            oldWdtt.forEach { removeWdttKeys(prefs, it) }
+            oldProxy.forEach { removeProxyKeys(prefs, it) }
+            val oldWdttSet = oldWdtt.toHashSet()
+            val oldProxySet = oldProxy.toHashSet()
+            prefs[wdttIdsKey] = wdttIds.filter { it !in oldWdttSet }.joinToString(",")
+            prefs[proxyIdsKey] = proxyIds.filter { it !in oldProxySet }.joinToString(",")
+        }
+    }
 
     /** Точка входа SubscriptionRepository: применяет обновление подписки. */
     override suspend fun onSubscriptionUpdated(subscriptionId: String, parsed: ParsedSubscription) {

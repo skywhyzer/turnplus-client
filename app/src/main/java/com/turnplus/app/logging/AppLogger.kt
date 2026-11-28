@@ -9,8 +9,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.time.Instant
@@ -65,7 +63,7 @@ object AppLogger {
     private val Q_PASSWORD =
         Regex("""\bq_[A-Za-z0-9]{6,}\b""")
 
-    private val mutex = Mutex()
+    private val lock = Any()
     private val buffer = ArrayDeque<LogEntry>()
     private val exportFormat: DateTimeFormatter =
         DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss").withZone(ZoneId.systemDefault())
@@ -90,7 +88,7 @@ object AppLogger {
      */
     fun setMaxEntries(value: Int) {
         val limited = value.coerceIn(MIN_MAX_ENTRIES, 100_000)
-        mutex.withLock {
+        synchronized(lock) {
             maxEntries = limited
             while (buffer.size > limited) buffer.removeFirst()
         }
@@ -100,7 +98,7 @@ object AppLogger {
     fun log(level: Level, source: String, message: String) {
         val sanitized = sanitize(message)
         val timestamp = System.currentTimeMillis()
-        val (entry, eventSeq) = mutex.withLock {
+        val (entry, eventSeq) = synchronized(lock) {
             val e = LogEntry(timestampMs = timestamp, level = level, source = source, message = sanitized)
             val s = ++seq
             buffer.addLast(e)
@@ -119,17 +117,15 @@ object AppLogger {
     fun error(source: String, message: String) = log(Level.ERROR, source, message)
 
     /** Снимок буфера (новые записи вверху списка добавляются, порядок хронологический). */
-    fun entries(): List<LogEntry> = mutex.withLock { buffer.toList() }
+    fun entries(): List<LogEntry> = synchronized(lock) { buffer.toList() }
 
-    /** Очистить буфер (UI «Очистить логи»). Replay-хвост SharedFlow не откатывается. */
-    fun clear() = mutex.withLock { buffer.clear() }
+    // Очистить буфер (UI «Очистить логи»). Replay-хвост SharedFlow не откатывается.
+    fun clear() = synchronized(lock) { buffer.clear() }
 
-    /**
-     * Маскирует секреты в тексте сообщения:
-     *  - `(pass|password|token|auth|uuid|secret|key)=…` → `ключ=***`;
-     *  - `vless://…@` / `hysteria2://…@` (также hy2) → `scheme://***@`;
-     *  - VK-пароли `\bq_[A-Za-z0-9]{6,}\b` → `q_***`.
-     */
+    // Маскирует секреты в тексте сообщения:
+    //  - (pass|password|token|auth|uuid|secret|key)=... -> ключ=***
+    //  - vless://...@ / hysteria2://...@ (также hy2) -> scheme://***@
+    //  - VK-пароли \bq_[A-Za-z0-9]{6,}\b -> q_***
     fun sanitize(message: String): String {
         var s = message
         if (s.isEmpty()) return s
@@ -139,17 +135,14 @@ object AppLogger {
         return s
     }
 
-    /** TXT-экспорт буфера: `2026-11-28 15:30:01 [WARN] [wdtt] сообщение` по строке. */
+    // TXT-экспорт буфера: `2026-11-28 15:30:01 [WARN] [wdtt] сообщение` по строке.
     fun export(): String = entries().joinToString("\n") { e ->
         "${exportFormat.format(Instant.ofEpochMilli(e.timestampMs))} " +
             "[${e.level}] [${e.source}] ${e.message}"
     }
 
-    /**
-     * Пишет [export] в `filesDir/logs/turnplus-log-<ts>.txt` (FileProvider
-     * отдаёт наружу). Держит не более [MAX_EXPORT_FILES] последних файлов,
-     * старые удаляет. Возвращает созданный файл.
-     */
+    // Пишет export() в filesDir/logs/turnplus-log-<ts>.txt (FileProvider отдаёт наружу).
+    // Держит не более MAX_EXPORT_FILES последних файлов, старые удаляет.
     suspend fun saveExport(context: Context): File = withContext(Dispatchers.IO) {
         val dir = File(context.applicationContext.filesDir, "logs").apply { mkdirs() }
         val file = File(dir, "${EXPORT_FILE_PREFIX}${System.currentTimeMillis()}.txt")

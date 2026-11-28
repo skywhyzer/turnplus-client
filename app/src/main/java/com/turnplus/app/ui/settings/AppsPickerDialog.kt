@@ -61,7 +61,7 @@ fun AppsPickerDialog(
     }
 
     // Предвыбранные пакеты из настроек (CSV).
-    val savedCsv by appSettings.appPackagesFlow.collectAsState(initial = "")
+    val savedCsv by remember(appSettings) { appSettings.appPackages() }.collectAsState(initial = "")
     var selected by remember(savedCsv) {
         mutableStateOf(savedCsv.split(',').filter { it.isNotBlank() }.toSet())
     }

@@ -51,7 +51,8 @@ fun SubscriptionsScreen(context: Context) {
 
     // Индикатор автообновления — только отображение настройки;
     // старт/стоп SubscriptionsAutoUpdater выполняет слой приложения.
-    val autoHours by appSettings.subscriptionsAutoRefreshHoursFlow.collectAsState(initial = -1)
+    val autoHours by remember(appSettings) { appSettings.subscriptionsAutoRefreshHours() }
+        .collectAsState(initial = -1)
 
     var newUrl by remember { mutableStateOf("") }
     var newName by remember { mutableStateOf("") }

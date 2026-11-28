@@ -4,12 +4,14 @@
 // WakeLock/WifiLock на время работы.
 package com.turnplus.app.tunnel
 
+import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -18,8 +20,6 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
-import android.os.ServiceInfo
-import androidx.annotation.SuppressLint
 import com.turnplus.app.R
 import com.turnplus.app.logging.AppLogger
 import com.turnplus.app.notifications.NotificationHelper
@@ -165,6 +165,7 @@ class TunnelService : Service() {
         val appContext = applicationContext
         val engine = ConnectionManager.activeEngineSnapshot()
             ?: ConnectionManager.currentEngine(appContext)
+            ?: return
         engineRef = engine
         val state = engine.state.value
         val engineAlive = engine.isRunning &&

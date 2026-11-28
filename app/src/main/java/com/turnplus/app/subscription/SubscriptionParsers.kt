@@ -49,7 +49,7 @@ object QwdttJsonParser : SubscriptionParser {
         parseDetailed(content).parsed
 
     /** Полный разбор с ключом формата (используется авто-детектом). */
-    fun parseDetailed(content: String): DetectedSubscription {
+    internal fun parseDetailed(content: String): DetectedSubscription {
         val trimmed = content.trim()
         if (trimmed.isEmpty()) throw SubscriptionParseException("Пустое содержимое подписки")
         val servers = mutableListOf<ServerEntry>()

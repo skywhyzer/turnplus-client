@@ -227,7 +227,7 @@ class AppSettings(context: Context) {
         dataStore.edit { prefs -> prefs[TURN_HOSTS] = value.trim() }
     }
 
-    /** DNS для запросов к VK: yandex/cloudflare/google/doh-*/custom:IP. По умолчанию "yandex". */
+    /** DNS для запросов к VK: yandex/cloudflare/google/doh-.../custom:IP. По умолчанию "yandex". */
     fun goDnsPreset(): Flow<String> = data.map { normalizeGoDnsPreset(it[GO_DNS_PRESET]) }
 
     suspend fun setGoDnsPreset(value: String) {

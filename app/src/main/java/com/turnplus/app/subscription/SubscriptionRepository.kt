@@ -47,6 +47,7 @@ data class SubscriptionUpdateEvent(
  */
 interface SubscriptionUpdateListener {
     suspend fun onSubscriptionUpdated(subscriptionId: String, parsed: ParsedSubscription)
+    suspend fun onSubscriptionRemoved(subscriptionId: String) {}
 }
 
 /**
@@ -69,6 +70,9 @@ class SubscriptionRepository(context: Context) {
 
         private const val USER_AGENT = "TURNPLUS-Subscription/1.0"
         private const val HTTP_TIMEOUT_SECONDS = 20L
+
+        private val sharedUpdateEvents = MutableSharedFlow<SubscriptionUpdateEvent>(extraBufferCapacity = 16)
+        private val sharedListeners = CopyOnWriteArrayList<SubscriptionUpdateListener>()
     }
 
     private val appContext = context.applicationContext
@@ -80,24 +84,20 @@ class SubscriptionRepository(context: Context) {
         .readTimeout(HTTP_TIMEOUT_SECONDS, TimeUnit.SECONDS)
         .build()
 
-    private val _updateEvents = MutableSharedFlow<SubscriptionUpdateEvent>(extraBufferCapacity = 16)
-
     /** Поток событий успешных обновлений (для UI и серверного слоя). */
-    val updateEvents: SharedFlow<SubscriptionUpdateEvent> = _updateEvents.asSharedFlow()
-
-    private val listeners = CopyOnWriteArrayList<SubscriptionUpdateListener>()
+    val updateEvents: SharedFlow<SubscriptionUpdateEvent> = sharedUpdateEvents.asSharedFlow()
 
     /** Регистрирует слушателя обновлений (дубль игнорируется). */
     fun addListener(listener: SubscriptionUpdateListener) {
-        listeners.addIfAbsent(listener)
+        sharedListeners.addIfAbsent(listener)
     }
 
     fun removeListener(listener: SubscriptionUpdateListener) {
-        listeners.remove(listener)
+        sharedListeners.remove(listener)
     }
 
     /** Текущие подписки (реактивный список для UI). */
-    suspend fun subscriptions(): Flow<List<Subscription>> = dataStore.data
+    fun subscriptions(): Flow<List<Subscription>> = dataStore.data
         .catch { emit(emptyPreferences()) }
         .map { prefs -> readSubscriptions(prefs) }
 
@@ -146,7 +146,18 @@ class SubscriptionRepository(context: Context) {
         return getSubscriptionOnce(id) ?: Subscription(id = id, name = trimmedName, url = trimmedUrl)
     }
 
-    /** Удаляет подписку. Серверы подписки (в ведении слушателя) не трогаем. */
+    /** Переименовывает подписку. */
+    suspend fun renameSubscription(id: String, newName: String) {
+        val trimmed = newName.trim()
+        if (trimmed.isEmpty()) throw SubscriptionParseException("Имя подписки не может быть пустым")
+        dataStore.edit { prefs ->
+            if (id in readIds(prefs)) {
+                prefs[nameKey(id)] = trimmed
+            }
+        }
+    }
+
+    /** Удаляет подписку и уведомляет слушателей для очистки её серверов. */
     suspend fun removeSubscription(id: String) {
         dataStore.edit { prefs ->
             val ids = readIds(prefs).toMutableList()
@@ -158,6 +169,14 @@ class SubscriptionRepository(context: Context) {
             prefs.remove(lastSyncAtKey(id))
             prefs.remove(lastSyncErrorKey(id))
             prefs.remove(kindKey(id))
+        }
+        for (listener in sharedListeners) {
+            try {
+                listener.onSubscriptionRemoved(id)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+            }
         }
     }
 
@@ -302,8 +321,8 @@ class SubscriptionRepository(context: Context) {
 
     /** Рассылает событие: SharedFlow + прямые слушатели. */
     private suspend fun notifyUpdated(id: String, parsed: ParsedSubscription) {
-        _updateEvents.emit(SubscriptionUpdateEvent(id, parsed))
-        for (listener in listeners) {
+        sharedUpdateEvents.emit(SubscriptionUpdateEvent(id, parsed))
+        for (listener in sharedListeners) {
             try {
                 listener.onSubscriptionUpdated(id, parsed)
             } catch (e: CancellationException) {

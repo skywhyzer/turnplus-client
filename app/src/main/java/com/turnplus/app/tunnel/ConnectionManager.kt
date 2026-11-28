@@ -42,6 +42,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -345,13 +346,35 @@ object ConnectionManager {
         if (existing != null) job.cancel()
     }
 
-    /** Режим из настроек -> UiState (один коллектор на процесс). */
+    /** Запускает фоновую синхронизацию режима и выбранного сервера из настроек. */
+    fun observeSettings(context: Context) {
+        ensureModeCollector(context)
+    }
+
+    /** Режим и выбранный сервер из настроек/реестра -> UiState (один коллектор на процесс). */
     private fun ensureModeCollector(context: Context) {
         if (modeFlowJob != null) return
-        val settings = AppSettings(context.applicationContext)
+        val appContext = context.applicationContext
+        val settings = AppSettings(appContext)
+        val registry = ServerRegistry(appContext)
         modeFlowJob = scope.launch {
-            settings.appMode().collect { mode ->
-                _uiState.update { it.copy(mode = mode) }
+            combine(
+                settings.appMode(),
+                settings.selectedWdttServerId(),
+                settings.selectedProxyServerId(),
+                registry.servers(),
+            ) { mode, wdttId, proxyId, servers ->
+                val targetId = if (mode == AppMode.WDTT) wdttId else proxyId
+                val entry = servers.firstOrNull { it.id == targetId }
+                Triple(mode, entry?.displayName.orEmpty(), entry?.latencyMs)
+            }.collect { (mode, serverName, latency) ->
+                _uiState.update {
+                    it.copy(
+                        mode = mode,
+                        selectedServerName = serverName,
+                        latencyMs = latency,
+                    )
+                }
             }
         }
     }

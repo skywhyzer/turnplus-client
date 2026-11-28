@@ -52,10 +52,10 @@ fun LogsScreen(context: Context) {
     val snackbarHostState = remember { SnackbarHostState() }
     val timeFormat = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
 
-    // Полный буфер при входе; новые записи добавляются событиями logEvents.
+    // Полный буфер при входе; при новом событии перечитываем буфер (исключает дубли replay).
     var entries by remember { mutableStateOf(AppLogger.entries()) }
     LaunchedEffect(Unit) {
-        AppLogger.logEvents.collect { entry -> entries = entries + entry }
+        AppLogger.events.collect { entries = AppLogger.entries() }
     }
 
     var minLevel by remember { mutableStateOf(0) }
