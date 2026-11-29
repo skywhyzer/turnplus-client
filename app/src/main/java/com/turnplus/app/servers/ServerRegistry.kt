@@ -79,6 +79,7 @@ class ServerRegistry(context: Context) : SubscriptionUpdateListener {
         private fun wdttLatencyKey(id: String) = longPreferencesKey("wdtt_latency_$id")
         private fun wdttCheckedKey(id: String) = longPreferencesKey("wdtt_checked_$id")
         private fun wdttErrorKey(id: String) = stringPreferencesKey("wdtt_error_$id")
+        private fun wdttCountryKey(id: String) = stringPreferencesKey("wdtt_cc_$id")
 
         // ═══ Поля ProxySpec ═══
         private fun proxyNameKey(id: String) = stringPreferencesKey("proxy_name_$id")
@@ -93,6 +94,7 @@ class ServerRegistry(context: Context) : SubscriptionUpdateListener {
         private fun proxyLatencyKey(id: String) = longPreferencesKey("proxy_latency_$id")
         private fun proxyCheckedKey(id: String) = longPreferencesKey("proxy_checked_$id")
         private fun proxyErrorKey(id: String) = stringPreferencesKey("proxy_error_$id")
+        private fun proxyCountryKey(id: String) = stringPreferencesKey("proxy_cc_$id")
 
         /** Одноразовость фоновой миграции plaintext-секретов (несколько экземпляров реестра). */
         @Volatile
@@ -196,6 +198,7 @@ class ServerRegistry(context: Context) : SubscriptionUpdateListener {
         latencyMs = prefs[wdttLatencyKey(id)],
         lastCheckedAt = prefs[wdttCheckedKey(id)],
         lastError = prefs[wdttErrorKey(id)]?.takeIf { it.isNotBlank() },
+        countryCode = prefs[wdttCountryKey(id)] ?: "",
     )
 
     /** null = протокол в хранилище не распознаётся (битая запись отфильтровывается). */
@@ -215,6 +218,7 @@ class ServerRegistry(context: Context) : SubscriptionUpdateListener {
             latencyMs = prefs[proxyLatencyKey(id)],
             lastCheckedAt = prefs[proxyCheckedKey(id)],
             lastError = prefs[proxyErrorKey(id)]?.takeIf { it.isNotBlank() },
+            countryCode = prefs[proxyCountryKey(id)] ?: "",
         )
     }
 
@@ -256,6 +260,7 @@ class ServerRegistry(context: Context) : SubscriptionUpdateListener {
             lastCheckedAt = s.lastCheckedAt,
             lastError = s.lastError,
         )
+        if (s.countryCode.isBlank()) prefs.remove(wdttCountryKey(id)) else prefs[wdttCountryKey(id)] = s.countryCode.uppercase()
     }
 
     private fun putProxyFields(prefs: MutablePreferences, id: String, s: ProxySpec) {
@@ -278,6 +283,7 @@ class ServerRegistry(context: Context) : SubscriptionUpdateListener {
             lastCheckedAt = s.lastCheckedAt,
             lastError = s.lastError,
         )
+        if (s.countryCode.isBlank()) prefs.remove(proxyCountryKey(id)) else prefs[proxyCountryKey(id)] = s.countryCode.uppercase()
     }
 
     private fun putSubscriptionId(
@@ -316,6 +322,7 @@ class ServerRegistry(context: Context) : SubscriptionUpdateListener {
         prefs.remove(wdttLatencyKey(id))
         prefs.remove(wdttCheckedKey(id))
         prefs.remove(wdttErrorKey(id))
+        prefs.remove(wdttCountryKey(id))
     }
 
     private fun removeProxyKeys(prefs: MutablePreferences, id: String) {
@@ -331,6 +338,7 @@ class ServerRegistry(context: Context) : SubscriptionUpdateListener {
         prefs.remove(proxyLatencyKey(id))
         prefs.remove(proxyCheckedKey(id))
         prefs.remove(proxyErrorKey(id))
+        prefs.remove(proxyCountryKey(id))
     }
 
     private fun appendId(
@@ -464,6 +472,23 @@ class ServerRegistry(context: Context) : SubscriptionUpdateListener {
         dataStore.edit { prefs ->
             if (id !in csvIds(prefs[proxyIdsKey])) return@edit
             prefs[proxyNameKey(id)] = newName.trim()
+        }
+    }
+
+    /** Массово сохраняет определённые ISO-коды стран (serverId -> "DE") одной транзакцией DataStore. */
+    suspend fun updateCountryCodes(updates: Map<String, String>) = withContext(Dispatchers.IO) {
+        if (updates.isEmpty()) return@withContext
+        dataStore.edit { prefs ->
+            val wdttSet = csvIds(prefs[wdttIdsKey]).toHashSet()
+            val proxySet = csvIds(prefs[proxyIdsKey]).toHashSet()
+            updates.forEach { (id, rawCode) ->
+                val code = rawCode.trim().uppercase()
+                if (code.length != 2) return@forEach
+                when {
+                    id in wdttSet -> prefs[wdttCountryKey(id)] = code
+                    id in proxySet -> prefs[proxyCountryKey(id)] = code
+                }
+            }
         }
     }
 

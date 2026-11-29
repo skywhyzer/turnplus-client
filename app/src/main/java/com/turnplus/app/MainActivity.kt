@@ -217,7 +217,10 @@ fun AppScaffold(activity: ComponentActivity) {
                             onOpenDeploy = { activeOverlay = OverlayScreen.DEPLOY },
                         )
 
-                        MainTab.LOGS -> LogsScreen(context)
+                        MainTab.LOGS -> LogsScreen(
+                            context = context,
+                            onOpenDiagnostics = { activeOverlay = OverlayScreen.DIAGNOSTICS },
+                        )
                     }
                 }
             }

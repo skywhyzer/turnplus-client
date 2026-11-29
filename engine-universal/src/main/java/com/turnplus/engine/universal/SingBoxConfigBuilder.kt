@@ -21,9 +21,16 @@ internal object SingBoxConfigBuilder {
     private const val PROXY_TAG = "proxy"
     private const val DIRECT_TAG = "direct"
 
+    /** Нормализует уровень логирования sing-box (`warn` / `info` / `debug`). */
+    fun normalizeLogLevel(raw: String?): String = when (raw?.trim()?.lowercase()) {
+        "warn", "warning" -> "warn"
+        "debug", "trace" -> "debug"
+        else -> "info"
+    }
+
     /** Полная VPN-конфигурация с TUN-inbound и маршрутизацией. */
-    fun buildTunnelConfig(spec: ProxySpec, tun: TunParams, detailedLogs: Boolean = false): String =
-        buildTunnelConfigWithOutbound(buildOutbound(spec), tun, detailedLogs)
+    fun buildTunnelConfig(spec: ProxySpec, tun: TunParams, logLevel: String = "info"): String =
+        buildTunnelConfigWithOutbound(buildOutbound(spec), tun, normalizeLogLevel(logLevel))
 
     /**
      * Полная VPN-конфигурация, направляющая весь TUN-трафик в локальный SOCKS5-прокси
@@ -32,20 +39,20 @@ internal object SingBoxConfigBuilder {
     fun buildSocksBridgeTunnelConfig(
         socksPort: Int,
         tun: TunParams,
-        detailedLogs: Boolean = false,
+        logLevel: String = "info",
     ): String {
         val socksOutbound = JSONObject()
             .put("type", "socks")
             .put("tag", PROXY_TAG)
             .put("server", "127.0.0.1")
             .put("server_port", socksPort)
-        return buildTunnelConfigWithOutbound(socksOutbound, tun, detailedLogs)
+        return buildTunnelConfigWithOutbound(socksOutbound, tun, normalizeLogLevel(logLevel))
     }
 
     private fun buildTunnelConfigWithOutbound(
         proxyOutbound: JSONObject,
         tun: TunParams,
-        detailedLogs: Boolean,
+        logLevel: String,
     ): String {
         val bypass = parseBypassRules(tun.bypassRules)
         val root = JSONObject()
@@ -53,7 +60,7 @@ internal object SingBoxConfigBuilder {
         root.put(
             "log",
             JSONObject().apply {
-                put("level", if (detailedLogs) "debug" else "info")
+                put("level", logLevel)
                 put("timestamp", false)
             },
         )

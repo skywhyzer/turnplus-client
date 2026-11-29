@@ -1,6 +1,4 @@
-// TURNPLUS Client — UI: экран «Настройки» (Material 3, тёмная тема).
-// Основные параметры всегда под рукой; тонкая настройка протокола, bypass-списков
-// и логов аккуратно убрана в раскрывающиеся блоки «Дополнительно».
+// TURNPLUS Client — UI: экран «Настройки» с чётким разделением движков (WDTT / sing-box / Общие).
 @file:OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 
 package com.turnplus.app.ui.settings
@@ -9,7 +7,18 @@ import android.content.Context
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -17,8 +26,33 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -26,11 +60,19 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.turnplus.app.settings.AppSettings
+import com.turnplus.app.tunnel.ConnectionManager
+import com.turnplus.core.model.AppMode
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 private val KNOWN_DNS = listOf("yandex", "cloudflare", "google", "operator")
+
+private enum class SettingsTab(val label: String) {
+    WDTT("WDTT"),
+    SING_BOX("sing-box"),
+    COMMON("Общие"),
+}
 
 @Composable
 fun SettingsScreen(
@@ -47,6 +89,8 @@ fun SettingsScreen(
     val goDns by remember(appSettings) { appSettings.goDnsPreset() }.collectAsState(initial = "")
     val globalVkHashes by remember(appSettings) { appSettings.globalVkHashes() }.collectAsState(initial = "")
     val vkAnonPath by remember(appSettings) { appSettings.vkAnonPath() }.collectAsState(initial = "")
+    val workersOverride by remember(appSettings) { appSettings.wdttWorkersOverride() }.collectAsState(initial = 0)
+    val singBoxLogLevel by remember(appSettings) { appSettings.singBoxLogLevel() }.collectAsState(initial = "info")
     val appFilterMode by remember(appSettings) { appSettings.appFilterMode() }.collectAsState(initial = "")
     val appPackages by remember(appSettings) { appSettings.appPackages() }.collectAsState(initial = "")
     val bypassRules by remember(appSettings) { appSettings.bypassRules() }.collectAsState(initial = "")
@@ -64,8 +108,20 @@ fun SettingsScreen(
     val bypassCount = remember(bypassRules) {
         bypassRules.lines().count { it.isNotBlank() }
     }
-    var showAppsPicker by remember { mutableStateOf(false) }
+    val libboxVersion = remember(context) {
+        ConnectionManager.universalEngine(context).coreVersion()
+    }
 
+    var selectedTab by rememberSaveable {
+        mutableStateOf(
+            if (ConnectionManager.uiState.value.mode == AppMode.UNIVERSAL) {
+                SettingsTab.SING_BOX
+            } else {
+                SettingsTab.WDTT
+            },
+        )
+    }
+    var showAppsPicker by remember { mutableStateOf(false) }
     var wdttExpanded by remember { mutableStateOf(false) }
     var bypassExpanded by remember { mutableStateOf(false) }
     var extraExpanded by remember { mutableStateOf(false) }
@@ -102,166 +158,228 @@ fun SettingsScreen(
                 Text("Настройки", style = MaterialTheme.typography.headlineSmall)
             }
 
-            // ——— Режим WDTT (основное) ———
-            SectionCard("Подключение WDTT") {
-                ChoiceRow(
-                    label = "Транспорт на устройстве",
-                    subtitle = "VPN (WireGuard) — стандартный, Raw TUN — быстрее и легче",
-                    options = listOf("vpn" to "VPN", "rawtun" to "Raw TUN", "socks" to "SOCKS"),
-                    selected = connectionMode,
-                ) { value -> appSettings.setConnectionMode(value) }
-
-                SwitchRow(
-                    title = "Быстрый режим (без DTLS)",
-                    subtitle = "Убирает двойное шифрование — выше скорость на слабых VPS",
-                    checked = noDtls,
-                ) { checked -> appSettings.setNoDtls(checked) }
-
-                SettingsTextField(
-                    label = "Общие VK-хеши (запасные)",
-                    value = globalVkHashes,
-                    placeholder = "ссылка vk.com/call/join/... или хеш",
-                    multiline = false,
-                ) { value -> appSettings.setGlobalVkHashes(value) }
-
-                val wdttSummary = buildString {
-                    append(if (obfs == "video") "Video" else "Audio")
-                    append(" · ")
-                    append(if (turnTransport == "tcp") "TCP" else "UDP")
-                    if (goDns.isNotBlank()) append(" · $goDns")
-                }
-                ExpandableSubsection(
-                    title = "Тонкая настройка протокола",
-                    summary = wdttSummary,
-                    expanded = wdttExpanded,
-                    onToggle = { wdttExpanded = !wdttExpanded },
-                ) {
-                    ChoiceRow(
-                        label = "Обфускация RTP",
-                        subtitle = "Тип медиа-трафика для маскировки",
-                        options = listOf("audio" to "Audio", "video" to "Video"),
-                        selected = obfs,
-                    ) { value -> appSettings.setObfsMode(value) }
-
-                    ChoiceRow(
-                        label = "Транспорт TURN",
-                        options = listOf("udp" to "UDP", "tcp" to "TCP"),
-                        selected = turnTransport,
-                    ) { value -> appSettings.setTurnTransport(value) }
-
-                    SettingsTextField(
-                        label = "Свои TURN-хосты",
-                        value = turnHosts,
-                        placeholder = "хосты через запятую (необязательно)",
-                    ) { value -> appSettings.setTurnHosts(value) }
-
-                    DnsRow(current = goDns) { value -> appSettings.setGoDnsPreset(value) }
-
-                    ChoiceRow(
-                        label = "Путь анонимного VK",
-                        options = listOf("vkcalls" to "VK Calls", "legacy" to "Legacy"),
-                        selected = vkAnonPath,
-                    ) { value -> appSettings.setVkAnonPath(value) }
-
-                    ReadOnlyRow(title = "Режим капчи", subtitle = "Авто (Go) · решается движком")
+            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                SettingsTab.entries.forEachIndexed { idx, tab ->
+                    SegmentedButton(
+                        selected = selectedTab == tab,
+                        onClick = { selectedTab = tab },
+                        shape = SegmentedButtonDefaults.itemShape(idx, SettingsTab.entries.size),
+                    ) {
+                        Text(tab.label, maxLines = 1, softWrap = false)
+                    }
                 }
             }
 
-            // ——— Split tunneling ———
-            SectionCard("Приложения и маршруты") {
-                val filterHint = if (appFilterMode == "whitelist") {
-                    "Только выбранные приложения пойдут через VPN"
-                } else {
-                    "Выбранные приложения пойдут напрямую (мимо VPN)"
+            when (selectedTab) {
+                SettingsTab.WDTT -> {
+                    SectionCard("Движок WDTT (turn-server)") {
+                        ChoiceRow(
+                            label = "Транспорт на устройстве",
+                            subtitle = "VPN (WireGuard) — стандартный, Raw TUN — быстрее и легче",
+                            options = listOf("vpn" to "VPN", "rawtun" to "Raw TUN", "socks" to "SOCKS"),
+                            selected = connectionMode,
+                        ) { value -> appSettings.setConnectionMode(value) }
+
+                        SwitchRow(
+                            title = "Быстрый режим (без DTLS)",
+                            subtitle = "Убирает двойное шифрование (порт 56002) — выше скорость на слабых VPS",
+                            checked = noDtls,
+                        ) { checked -> appSettings.setNoDtls(checked) }
+
+                        ChoiceRow(
+                            label = "Количество потоков (воркеров)",
+                            subtitle = "Больше потоков — выше пропускная способность. До 27 на 1 VK-хеш (36 — от 2 хешей).",
+                            options = listOf("0" to "Авто", "9" to "9", "18" to "18", "27" to "27", "36" to "36"),
+                            selected = workersOverride.toString(),
+                        ) { value -> appSettings.setWdttWorkersOverride(value.toIntOrNull() ?: 0) }
+
+                        SettingsTextField(
+                            label = "Общие VK-хеши (запасные)",
+                            value = globalVkHashes,
+                            placeholder = "ссылка vk.com/call/join/... или хеш",
+                            multiline = false,
+                        ) { value -> appSettings.setGlobalVkHashes(value) }
+
+                        val wdttSummary = buildString {
+                            append(if (obfs == "video") "Video" else "Audio")
+                            append(" · ")
+                            append(if (turnTransport == "tcp") "TCP" else "UDP")
+                            if (goDns.isNotBlank()) append(" · $goDns")
+                        }
+                        ExpandableSubsection(
+                            title = "Тонкая настройка протокола WDTT",
+                            summary = wdttSummary,
+                            expanded = wdttExpanded,
+                            onToggle = { wdttExpanded = !wdttExpanded },
+                        ) {
+                            ChoiceRow(
+                                label = "Обфускация RTP",
+                                subtitle = "Тип медиа-трафика для маскировки",
+                                options = listOf("audio" to "Audio", "video" to "Video"),
+                                selected = obfs,
+                            ) { value -> appSettings.setObfsMode(value) }
+
+                            ChoiceRow(
+                                label = "Транспорт TURN",
+                                options = listOf("udp" to "UDP", "tcp" to "TCP"),
+                                selected = turnTransport,
+                            ) { value -> appSettings.setTurnTransport(value) }
+
+                            SettingsTextField(
+                                label = "Свои TURN-хосты",
+                                value = turnHosts,
+                                placeholder = "хосты через запятую (необязательно)",
+                            ) { value -> appSettings.setTurnHosts(value) }
+
+                            DnsRow(current = goDns) { value -> appSettings.setGoDnsPreset(value) }
+
+                            ChoiceRow(
+                                label = "Путь анонимного VK",
+                                options = listOf("vkcalls" to "VK Calls", "legacy" to "Legacy"),
+                                selected = vkAnonPath,
+                            ) { value -> appSettings.setVkAnonPath(value) }
+
+                            ReadOnlyRow(title = "Режим капчи", subtitle = "Авто (Go) · решается движком")
+                        }
+                    }
+
+                    SectionCard("Примечание по архитектуре WDTT") {
+                        ReadOnlyRow(
+                            title = "Лимит потоков на сервер и VK-хеш",
+                            subtitle = "«Авто» берёт число потоков из профиля сервера (по умолчанию 9). На 1 VK-хеш доступно до 27 потоков, с 2+ VK-хешами — 36 и выше (до 162).",
+                        )
+                    }
                 }
-                ChoiceRow(
-                    label = "Фильтр приложений",
-                    subtitle = filterHint,
-                    options = listOf(
-                        "blacklist" to "Исключить",
-                        "whitelist" to "Только выбранные",
-                    ),
-                    selected = appFilterMode,
-                ) { value -> appSettings.setAppFilterMode(value) }
 
-                OutlinedButton(
-                    onClick = { showAppsPicker = true },
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(10.dp),
-                ) {
-                    Text("Выбрать приложения · $selectedAppCount")
+                SettingsTab.SING_BOX -> {
+                    SectionCard("Движок sing-box") {
+                        ChoiceRow(
+                            label = "Уровень логирования ядра",
+                            subtitle = "Влияет на детализацию событий libbox и Xray XHTTP при подключении",
+                            options = listOf("warn" to "Warn", "info" to "Info", "debug" to "Debug"),
+                            selected = singBoxLogLevel,
+                        ) { value -> appSettings.setSingBoxLogLevel(value) }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                        ReadOnlyRow(
+                            title = "Версия ядра libbox",
+                            subtitle = libboxVersion,
+                        )
+                        ReadOnlyRow(
+                            title = "Поддерживаемые протоколы",
+                            subtitle = "VLESS (TCP/WS/gRPC/HTTPUpgrade/TLS/Reality), Hysteria2, VLESS XHTTP (через мост libxray.so)",
+                        )
+                        ReadOnlyRow(
+                            title = "TUN и маршрутизация",
+                            subtitle = "TUN MTU 1400 · системный DNS через Android DnsResolver · общие правила фильтрации из вкладки «Общие»",
+                        )
+                    }
+
+                    SectionCard("Границы настроек") {
+                        ReadOnlyRow(
+                            title = "Параметры WDTT не влияют на sing-box",
+                            subtitle = "Воркеры, VK-хеши, RTP-обфускация, DTLS и TURN-транспорт относятся только к движку WDTT.",
+                        )
+                    }
                 }
 
-                ExpandableSubsection(
-                    title = "Исключения по доменам / IP (Bypass)",
-                    summary = if (bypassCount == 0) "нет правил" else "правил: $bypassCount",
-                    expanded = bypassExpanded,
-                    onToggle = { bypassExpanded = !bypassExpanded },
-                ) {
-                    SettingsTextField(
-                        label = "Bypass-правила",
-                        value = bypassRules,
-                        placeholder = "домены/IP/CIDR — по одному на строку",
-                        multiline = true,
-                    ) { value -> appSettings.setBypassRules(value) }
+                SettingsTab.COMMON -> {
+                    SectionCard("Приложения и маршруты (оба движка)") {
+                        val filterHint = if (appFilterMode == "whitelist") {
+                            "Только выбранные приложения пойдут через VPN"
+                        } else {
+                            "Выбранные приложения пойдут напрямую (мимо VPN)"
+                        }
+                        ChoiceRow(
+                            label = "Фильтр приложений",
+                            subtitle = filterHint,
+                            options = listOf(
+                                "blacklist" to "Исключить",
+                                "whitelist" to "Только выбранные",
+                            ),
+                            selected = appFilterMode,
+                        ) { value -> appSettings.setAppFilterMode(value) }
 
-                    SwitchRow(
-                        title = "Автообновление bypass",
-                        subtitle = "Периодически обновлять DNS-резолв доменов",
-                        checked = bypassAutoRefresh,
-                    ) { checked -> appSettings.setBypassAutoRefresh(checked) }
-                }
-            }
+                        OutlinedButton(
+                            onClick = { showAppsPicker = true },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(10.dp),
+                        ) {
+                            Text("Выбрать приложения · $selectedAppCount")
+                        }
 
-            // ——— Поведение и логи ———
-            SectionCard("Поведение") {
-                SwitchRow(
-                    title = "Автоподключение",
-                    subtitle = "Подключаться автоматически при запуске",
-                    checked = autoConnect,
-                ) { checked -> appSettings.setAutoConnect(checked) }
+                        ExpandableSubsection(
+                            title = "Исключения по доменам / IP (Bypass)",
+                            summary = if (bypassCount == 0) "нет правил" else "правил: $bypassCount",
+                            expanded = bypassExpanded,
+                            onToggle = { bypassExpanded = !bypassExpanded },
+                        ) {
+                            SettingsTextField(
+                                label = "Bypass-правила",
+                                value = bypassRules,
+                                placeholder = "домены/IP/CIDR — по одному на строку",
+                                multiline = true,
+                            ) { value -> appSettings.setBypassRules(value) }
 
-                SwitchRow(
-                    title = "Автовыбор лучшего сервера",
-                    subtitle = "По результатам последней проверки задержки",
-                    checked = autoSelectBest,
-                ) { checked -> appSettings.setAutoSelectBest(checked) }
+                            SwitchRow(
+                                title = "Автообновление bypass",
+                                subtitle = "Периодически обновлять DNS-резолв доменов",
+                                checked = bypassAutoRefresh,
+                            ) { checked -> appSettings.setBypassAutoRefresh(checked) }
+                        }
+                    }
 
-                val extraSummary = buildString {
-                    append(if (autoRefreshHours <= 0) "Подписки: выкл" else "Подписки: ${autoRefreshHours}ч")
-                    if (logMaxEntries > 0) append(" · Логи: $logMaxEntries")
-                }
-                ExpandableSubsection(
-                    title = "Подписки и журнал логов",
-                    summary = extraSummary,
-                    expanded = extraExpanded,
-                    onToggle = { extraExpanded = !extraExpanded },
-                ) {
-                    val hoursOptions = listOf(
-                        "0" to "Выкл", "2" to "2 ч", "4" to "4 ч",
-                        "6" to "6 ч", "12" to "12 ч", "24" to "24 ч",
-                    )
-                    val selectedHours =
-                        if (autoRefreshHours in listOf(0, 2, 4, 6, 12, 24)) autoRefreshHours.toString() else ""
-                    ChoiceRow(
-                        label = "Автообновление подписок",
-                        options = hoursOptions,
-                        selected = selectedHours,
-                    ) { value -> appSettings.setSubscriptionsAutoRefreshHours(value.toInt()) }
+                    SectionCard("Поведение и журнал") {
+                        SwitchRow(
+                            title = "Автоподключение",
+                            subtitle = "Подключаться автоматически при запуске",
+                            checked = autoConnect,
+                        ) { checked -> appSettings.setAutoConnect(checked) }
 
-                    SwitchRow(
-                        title = "Открывать логи при подключении",
-                        subtitle = "Сразу переходить во вкладку «Логи»",
-                        checked = openLogsOnConnect,
-                    ) { checked -> appSettings.setOpenLogsOnConnect(checked) }
+                        SwitchRow(
+                            title = "Автовыбор лучшего сервера",
+                            subtitle = "По результатам последней проверки задержки",
+                            checked = autoSelectBest,
+                        ) { checked -> appSettings.setAutoSelectBest(checked) }
 
-                    LogLimitRow(current = logMaxEntries) { value -> appSettings.setLogMaxEntries(value) }
+                        SwitchRow(
+                            title = "Открывать журнал при подключении",
+                            subtitle = "Сразу переходить во вкладку «Логи»",
+                            checked = openLogsOnConnect,
+                        ) { checked -> appSettings.setOpenLogsOnConnect(checked) }
 
-                    SwitchRow(
-                        title = "Подробные логи (Debug)",
-                        subtitle = "Детальная отладка движков",
-                        checked = detailedLogs,
-                    ) { checked -> appSettings.setDetailedLogs(checked) }
+                        SwitchRow(
+                            title = "Подробный режим журнала",
+                            subtitle = "Показывать Debug-сообщения, raw-строки и статистику в ленте",
+                            checked = detailedLogs,
+                        ) { checked -> appSettings.setDetailedLogs(checked) }
+
+                        val extraSummary = buildString {
+                            append(if (autoRefreshHours <= 0) "Подписки: выкл" else "Подписки: ${autoRefreshHours}ч")
+                            if (logMaxEntries > 0) append(" · Лимит логов: $logMaxEntries")
+                        }
+                        ExpandableSubsection(
+                            title = "Подписки и хранение логов",
+                            summary = extraSummary,
+                            expanded = extraExpanded,
+                            onToggle = { extraExpanded = !extraExpanded },
+                        ) {
+                            val hoursOptions = listOf(
+                                "0" to "Выкл", "2" to "2 ч", "4" to "4 ч",
+                                "6" to "6 ч", "12" to "12 ч", "24" to "24 ч",
+                            )
+                            val selectedHours =
+                                if (autoRefreshHours in listOf(0, 2, 4, 6, 12, 24)) autoRefreshHours.toString() else ""
+                            ChoiceRow(
+                                label = "Автообновление подписок",
+                                options = hoursOptions,
+                                selected = selectedHours,
+                            ) { value -> appSettings.setSubscriptionsAutoRefreshHours(value.toInt()) }
+
+                            LogLimitRow(current = logMaxEntries) { value -> appSettings.setLogMaxEntries(value) }
+                        }
+                    }
                 }
             }
 
@@ -356,7 +474,7 @@ private fun ExpandableSubsection(
 @Composable
 private fun ReadOnlyRow(title: String, subtitle: String) {
     Column(Modifier.fillMaxWidth()) {
-        Text(title, style = MaterialTheme.typography.bodyMedium)
+        Text(title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
         Text(
             subtitle,
             style = MaterialTheme.typography.bodySmall,
@@ -434,7 +552,7 @@ private fun DnsRow(current: String, onSet: suspend (String) -> Unit) {
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Text("DNS туннеля", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+        Text("DNS для VK", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             FilterChip(
                 selected = current == "yandex",

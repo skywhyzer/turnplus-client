@@ -171,6 +171,15 @@ interface VpnEngine {
     val isRunning: Boolean
 }
 
+/** Уровень события лога движка. */
+enum class EngineLogLevel {
+    DEBUG,
+    INFO,
+    SUCCESS,
+    WARN,
+    ERROR,
+}
+
 /** Событие лога движка (движок не пишет в общий лог сам — эмитит событие). */
 data class EngineLogEvent(
     /** Ключ дедупликации/тема (стабильный для одинаковых повторов). */
@@ -180,4 +189,11 @@ data class EngineLogEvent(
     /** Значимость: 0..99 (0 — служебное, 50 — важное, 99 — критическое). */
     val weight: Int,
     val isError: Boolean = false,
+    val level: EngineLogLevel = when {
+        isError -> EngineLogLevel.ERROR
+        weight == 0 -> EngineLogLevel.DEBUG
+        else -> EngineLogLevel.INFO
+    },
+    /** Исходная строка движка до сокращения/форматирования (для подробного режима). */
+    val rawMessage: String = message,
 )

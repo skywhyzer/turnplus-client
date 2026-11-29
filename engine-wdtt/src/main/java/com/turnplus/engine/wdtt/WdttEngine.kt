@@ -5,6 +5,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.util.Log
 import com.turnplus.core.engine.EngineLogEvent
+import com.turnplus.core.engine.EngineLogLevel
 import com.turnplus.core.engine.EngineStartConfig
 import com.turnplus.core.engine.EngineState
 import com.turnplus.core.engine.EngineStats
@@ -78,6 +79,35 @@ import kotlin.math.pow
  *   EngineLogEvent.key); стабильные ключи событий и счётчики
  *   circuit-breaker перенесены дословно.
  */
+/** Шаг машинной диагностики WDTT (`DIAG|{"ev":"step",...}`). */
+data class WdttDiagStep(
+    val id: String,
+    val title: String,
+    val state: String,
+    val text: String,
+    val timestampMs: Long = System.currentTimeMillis(),
+)
+
+/** Итоговый вердикт диагностики WDTT (`DIAG|{"ev":"verdict",...}`). */
+data class WdttDiagVerdict(
+    val code: String,
+    val sev: String,
+    val title: String,
+    val text: String,
+    val actions: List<String> = emptyList(),
+    val facts: Map<String, String> = emptyMap(),
+    val timestampMs: Long = System.currentTimeMillis(),
+)
+
+/** Состояние последнего прогона диагностики соединения WDTT. */
+data class WdttDiagSessionState(
+    val running: Boolean = false,
+    val trigger: String = "manual",
+    val mode: String = "",
+    val steps: List<WdttDiagStep> = emptyList(),
+    val verdict: WdttDiagVerdict? = null,
+)
+
 class WdttEngine private constructor(private val appContext: Context) : VpnEngine, RawTunHost {
 
     companion object {
@@ -127,6 +157,9 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
 
     private val _logEvents = MutableSharedFlow<EngineLogEvent>(replay = LOG_REPLAY)
     override val logEvents: SharedFlow<EngineLogEvent> = _logEvents
+
+    private val _diagnosticsState = MutableStateFlow<WdttDiagSessionState?>(null)
+    val diagnosticsState: StateFlow<WdttDiagSessionState?> = _diagnosticsState
 
     // ==================== Публичные точки подключения (app-слой) ====================
 
@@ -447,7 +480,7 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
                 )
                 return failStart("DNS недоступен")
             }
-            emitLog("go_dns_precheck_ok", "[СЕТЬ] DNS доступен: ${dnsProbe.statusText}", 1)
+            emitLog("go_dns_precheck_ok", "[СЕТЬ] DNS доступен: ${dnsProbe.statusText}", 5, level = EngineLogLevel.SUCCESS)
 
             if (!coroutineContext.isActive) {
                 return failStart("Подключение прервано")
@@ -697,7 +730,7 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
                             upMb = uplinkMb ?: previousStats?.upMb ?: 0.0,
                             summary = msg,
                         )
-                        emitLog("stats", "[СТАТИСТИКА] $msg", 3)
+                        emitLog("stats", "[СТАТИСТИКА] $msg", 0, level = EngineLogLevel.DEBUG, rawMessage = lineTrim)
                         return@forEachLine
                     }
 
@@ -711,16 +744,22 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
                             val isErr = text.contains("ошибка", true) ||
                                 text.contains("timeout", true) ||
                                 text.contains("не решил", true)
+                            val isDone = text.contains("решил") || text.contains("решила")
                             val stableKey = when {
                                 text.contains("старт") -> "captcha_auto_1"
                                 text.contains("Go v2") && text.contains("2 попыт") -> "captcha_auto_2"
                                 text.contains("WBV Auto попытка") -> "captcha_auto_3"
                                 text.contains("финальная") -> "captcha_auto_4"
                                 text.contains("ручной WebView") -> "captcha_auto_5"
-                                text.contains("решил") || text.contains("решила") -> "captcha_auto_done"
+                                isDone -> "captcha_auto_done"
                                 else -> "captcha_auto_${text.take(18).hashCode()}"
                             }
-                            emitLog(stableKey, "[КАПЧА AUTO] $text", 5, isErr)
+                            val lvl = when {
+                                isErr -> EngineLogLevel.ERROR
+                                isDone -> EngineLogLevel.SUCCESS
+                                else -> EngineLogLevel.INFO
+                            }
+                            emitLog(stableKey, "[КАПЧА AUTO] $text", 5, isErr, level = lvl, rawMessage = lineTrim)
                         }
 
                         // ═══ RJS капча логи: [КАПЧА RJS] со стабильными ключами-шагами ═══
@@ -738,7 +777,8 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
                                 text.contains("решена") -> "captcha_rjs_6"
                                 else -> "captcha_rjs_${text.take(15).hashCode()}"
                             }
-                            emitLog(stableKey, "[КАПЧА RJS] $text", 5)
+                            val lvl = if (text.contains("решена")) EngineLogLevel.SUCCESS else EngineLogLevel.INFO
+                            emitLog(stableKey, "[КАПЧА RJS] $text", 5, level = lvl, rawMessage = lineTrim)
                         }
 
                         // ═══ WV капча логи от Go: [КАПЧА WBV] со стабильными ключами ═══
@@ -753,36 +793,36 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
                                 isErr -> "captcha_wv_err"
                                 else -> "captcha_wv_go_other"
                             }
-                            emitLog(stableKey, "[КАПЧА WBV] $text", 5, isErr)
+                            emitLog(stableKey, "[КАПЧА WBV] $text", 5, isErr, rawMessage = lineTrim)
                         }
 
                         lineTrim.contains("Старт") || lineTrim.contains("Ожидайте") -> {
-                            emitLog("creds_start", "[ВК] Получение учетных данных...", 2)
+                            emitLog("creds_start", "[ВК] Получение учетных данных...", 2, rawMessage = lineTrim)
                             setConnectingStep("VK")
                         }
                         lineTrim.contains("Креды получены") ->
-                            emitLog("creds_lifetime", lineTrim, 2)
+                            emitLog("creds_lifetime", lineTrim, 2, rawMessage = lineTrim)
                         lineTrim.contains("Креды OK") || lineTrim.contains("Первые креды") -> {
-                            emitLog("creds_ok", "[ВК] Учетные данные проверены ✓", 2)
+                            emitLog("creds_ok", "[ВК] Учетные данные проверены ✓", 2, level = EngineLogLevel.SUCCESS, rawMessage = lineTrim)
                             setConnectingStep("WRAP")
                         }
                         lineTrim.contains("Решаю VK Smart Captcha") -> {
-                            emitLog("captcha_start", "[КАПЧА] Решение капчи...", 5)
+                            emitLog("captcha_start", "[КАПЧА] Решение капчи...", 5, rawMessage = lineTrim)
                             setConnectingStep("Капча")
                         }
                         lineTrim.contains("Smart Captcha решена") -> {
-                            emitLog("captcha_done", "[КАПЧА] Капча решена ✓", 5)
+                            emitLog("captcha_done", "[КАПЧА] Капча решена ✓", 5, level = EngineLogLevel.SUCCESS, rawMessage = lineTrim)
                             setConnectingStep("WRAP")
                         }
                         lineTrim.contains("капча не решена") || lineTrim.contains("ошибка решения капчи") -> {
-                            emitLog("captcha_failed", "[КАПЧА] Ошибка решения капчи", 5, isError = true)
+                            emitLog("captcha_failed", "[КАПЧА] Ошибка решения капчи", 5, isError = true, rawMessage = lineTrim)
                         }
                         lineTrim.contains("DNS для VK:") -> {
                             // Не дублируем выбор DNS в ленте — достаточно precheck OK/fail.
                         }
                         lineTrim.contains("[WRAP]") -> {
                             val text = lineTrim.substringAfter("[WRAP]").trim()
-                            emitLog("wrap_status", "[WRAP] $text", 1)
+                            emitLog("wrap_status", "[WRAP] $text", 1, rawMessage = lineTrim)
                             setConnectingStep("TURN")
                         }
                         lineTrim.contains("[TURN]") -> {
@@ -790,7 +830,7 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
                             val turnError = text.contains("Ошибка", true) ||
                                 text.contains("не удалось", true) ||
                                 text.contains("неполный ответ", true)
-                            emitLog("turn_${text.take(32).hashCode()}", "[TURN] $text", 2, turnError)
+                            emitLog("turn_${text.take(32).hashCode()}", "[TURN] $text", 2, turnError, rawMessage = lineTrim)
                         }
                         lineTrim.contains("Relay:") -> {
                             setConnectingStep("DTLS")
@@ -800,10 +840,10 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
                             setConnectingStep("Потоки")
                         }
                         lineTrim.contains("[DTLS] Рукопожатие") -> {
-                            emitLog("dtls_start", "[DTLS] Рукопожатие (Handshake)...", 1)
+                            emitLog("dtls_start", "[DTLS] Рукопожатие (Handshake)...", 1, rawMessage = lineTrim)
                         }
                         lineTrim.contains("DTLS ОК") -> {
-                            emitLog("dtls_ok", "[DTLS] Соединение установлено ✓", 1)
+                            emitLog("dtls_ok", "[DTLS] Соединение установлено ✓", 1, level = EngineLogLevel.SUCCESS, rawMessage = lineTrim)
                             setConnectingStep("Потоки")
                         }
                         lineTrim.contains("[READY]") -> {
@@ -833,17 +873,19 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
                                 "err_dtls", "err_worker" -> shortenWorkerError(mainLine)
                                 else -> mainLine
                             }
-                            emitLog(errorKey, errorMessage, 99, isError = true)
+                            emitLog(errorKey, errorMessage, 99, isError = true, level = EngineLogLevel.ERROR, rawMessage = lineTrim)
                             val hint = goHint ?: connectionErrorHint(mainLine)
                             if (hint != null) {
-                                emitLog("${errorKey}_hint", "[ПОДСКАЗКА] $hint", 99, isError = true)
+                                emitLog("${errorKey}_hint", "[ПОДСКАЗКА] $hint", 50, isError = false, level = EngineLogLevel.WARN, rawMessage = lineTrim)
                             }
                             if (errorKey == "err_vk_dns") {
                                 emitLog(
                                     "go_dns_tip",
                                     "[СЕТЬ] Откройте настройки сети и выберите другой DNS (Яндекс / Cloudflare / Google / Свой)",
-                                    99,
-                                    isError = true,
+                                    50,
+                                    isError = false,
+                                    level = EngineLogLevel.WARN,
+                                    rawMessage = lineTrim,
                                 )
                             }
                         }
@@ -912,22 +954,35 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
                         // [RAW-DIAG] из go_client (raw_diag.go): в logcat всегда,
                         // в логи движка — только ошибки (вес 50) или служебно (вес 0).
                         val isRawDiag = lineTrim.contains("[RAW-DIAG")
+                        val isVerboseGo = isRawDiag ||
+                            lineTrim.contains("[ДЕБАГ]") ||
+                            lineTrim.contains("[STDIN]") ||
+                            lineTrim.contains("[ДИСП]") ||
+                            lineTrim.contains("[СЕССИЯ") ||
+                            lineTrim.contains("[STREAM ") ||
+                            lineTrim.contains("[ГРУППА") ||
+                            lineTrim.contains("[КЛИЕНТ]") ||
+                            lineTrim.contains("[КОНФИГ]") ||
+                            lineTrim.contains("════")
                         if (isRawDiag) {
                             if (isError) Log.w("Go", lineTrim) else Log.i("Go", lineTrim)
-                            emitLog(
-                                "go_raw_diag_${lineTrim.hashCode()}",
-                                "[Go] $lineTrim",
-                                if (isError) 50 else 0,
-                                isError,
-                            )
-                        } else {
-                            emitLog(
-                                "go_unhandled_${lineTrim.hashCode()}",
-                                "[Go] $lineTrim",
-                                if (isError) 50 else 3,
-                                isError,
-                            )
                         }
+                        emitLog(
+                            key = if (isRawDiag) "go_raw_diag_${lineTrim.hashCode()}" else "go_unhandled_${lineTrim.hashCode()}",
+                            message = "[Go] $lineTrim",
+                            weight = when {
+                                isError -> 50
+                                isVerboseGo -> 0
+                                else -> 3
+                            },
+                            isError = isError,
+                            level = when {
+                                isError -> EngineLogLevel.ERROR
+                                isVerboseGo -> EngineLogLevel.DEBUG
+                                else -> EngineLogLevel.INFO
+                            },
+                            rawMessage = lineTrim,
+                        )
                     }
                 }
             } catch (e: Exception) {
@@ -1002,7 +1057,7 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
                     transportPackages,
                 )
                 markConnected("RAW $ip")
-                emitLog("rawtun_up", "[RAW] TUN поднят (ip=$ip, mtu=$mtu)", 2)
+                emitLog("rawtun_up", "[RAW] TUN поднят (ip=$ip, mtu=$mtu)", 10, level = EngineLogLevel.SUCCESS)
             } catch (e: Exception) {
                 val msg = "Ошибка запуска raw-VPN: ${e.readableMessage()}"
                 emitLog("rawtun_start_error", msg, 99, isError = true)
@@ -1036,6 +1091,7 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
                     onRoutesChanged = { reloadWireGuardRoutes() },
                 )
                 markConnected("WireGuard")
+                emitLog("wg_up", "[VPN] WireGuard туннель поднят ✓", 10, level = EngineLogLevel.SUCCESS)
             } catch (e: Exception) {
                 val msg = "Ошибка запуска VPN: ${e.readableMessage()}"
                 emitLog("vpn_start_error", msg, 99, isError = true)
@@ -1067,33 +1123,109 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
     private fun onDiagnosticsEvent(lineTrim: String) {
         val json = runCatching { JSONObject(lineTrim.substringAfter("DIAG|")) }.getOrNull() ?: return
         when (json.optString("ev")) {
-            "start" -> emitLog(
-                "diag_start",
-                "[ДИАГ] Проверка запущена (mode=${json.optString("mode")}, trigger=${json.optString("trigger")})",
-                3,
-            )
-            "step" -> emitLog(
-                "diag_step_${json.optString("step")}_${json.optString("state")}",
-                "[ДИАГ] ${json.optString("title")}: ${json.optString("text")}".trim(),
-                3,
-                json.optString("state") == "fail",
-            )
+            "start" -> {
+                val trigger = json.optString("trigger", "manual")
+                val mode = json.optString("mode", "")
+                _diagnosticsState.value = WdttDiagSessionState(
+                    running = true,
+                    trigger = trigger,
+                    mode = mode,
+                    steps = emptyList(),
+                    verdict = null,
+                )
+                emitLog(
+                    "diag_start",
+                    "[ДИАГ] Проверка запущена (mode=$mode, trigger=$trigger)",
+                    10,
+                    level = EngineLogLevel.INFO,
+                    rawMessage = lineTrim,
+                )
+            }
+            "step" -> {
+                val stepId = json.optString("step")
+                val title = json.optString("title")
+                val state = json.optString("state")
+                val text = json.optString("text")
+                val newStep = WdttDiagStep(id = stepId, title = title, state = state, text = text)
+                val prev = _diagnosticsState.value ?: WdttDiagSessionState(running = true)
+                val updatedSteps = prev.steps.toMutableList()
+                val idx = updatedSteps.indexOfFirst { it.id == stepId }
+                if (idx >= 0) updatedSteps[idx] = newStep else updatedSteps.add(newStep)
+                _diagnosticsState.value = prev.copy(steps = updatedSteps)
+                val lvl = when (state) {
+                    "fail" -> EngineLogLevel.ERROR
+                    "warn" -> EngineLogLevel.WARN
+                    "ok" -> EngineLogLevel.SUCCESS
+                    else -> EngineLogLevel.INFO
+                }
+                if (state != "run") {
+                    emitLog(
+                        "diag_step_${stepId}_$state",
+                        "[ДИАГ] $title: $text".trim(),
+                        10,
+                        isError = state == "fail",
+                        level = lvl,
+                        rawMessage = lineTrim,
+                    )
+                }
+            }
             "verdict" -> {
                 val code = json.optString("code")
+                val sev = json.optString("sev", "ok")
                 val title = json.optString("title")
+                val text = json.optString("text")
+                val actionsJson = json.optJSONArray("actions")
+                val actions = buildList {
+                    if (actionsJson != null) {
+                        for (i in 0 until actionsJson.length()) {
+                            actionsJson.optString(i).takeIf { it.isNotBlank() }?.let(::add)
+                        }
+                    }
+                }
+                val factsJson = json.optJSONObject("facts")
+                val facts = buildMap {
+                    if (factsJson != null) {
+                        val keys = factsJson.keys()
+                        while (keys.hasNext()) {
+                            val k = keys.next()
+                            put(k, factsJson.optString(k))
+                        }
+                    }
+                }
+                val verdict = WdttDiagVerdict(
+                    code = code,
+                    sev = sev,
+                    title = title,
+                    text = text,
+                    actions = actions,
+                    facts = facts,
+                )
+                val prev = _diagnosticsState.value ?: WdttDiagSessionState(running = true)
+                _diagnosticsState.value = prev.copy(verdict = verdict)
+
                 val isFatal = code in DIAG_FATAL_CODES
                 lastFatalDiagTitle = if (isFatal) title else null
+                val lvl = when (sev) {
+                    "ok" -> EngineLogLevel.SUCCESS
+                    "warn" -> EngineLogLevel.WARN
+                    else -> EngineLogLevel.ERROR
+                }
                 emitLog(
-                    "diag_verdict_${code}",
-                    "[ДИАГ] Итог: $title [${code}] ${json.optString("text")}".trim(),
-                    3,
-                    json.optString("sev") != "ok",
+                    "diag_verdict_$code",
+                    "[ДИАГ] Итог: $title [$code] $text".trim(),
+                    50,
+                    isError = sev == "error",
+                    level = lvl,
+                    rawMessage = lineTrim,
                 )
                 // Сервер прямо ответил, что с паролем, — воркеры будут
                 // биться впустую. Останавливаемся с понятной причиной.
                 if (isFatal && activeWorkersValue <= 0) {
                     handleCriticalError("\uD83D\uDD12 $title. Воркеры остановлены.")
                 }
+            }
+            "end" -> {
+                _diagnosticsState.value = _diagnosticsState.value?.copy(running = false)
             }
         }
     }
@@ -1106,7 +1238,7 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
             text.startsWith("Итог:") -> "diag_result"
             else -> "diag_" + text.drop(2).substringBefore(':').trim().hashCode()
         }
-        emitLog(key, "[ДИАГ] $text", 3)
+        emitLog(key, "[ДИАГ] $text", 3, rawMessage = lineTrim)
     }
 
     /**
@@ -1122,6 +1254,181 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
         }
         pendingManualDiag = true
         return false
+    }
+
+    /**
+     * Полная диагностика WDTT через VK TURN (`-diag-trigger` при активном туннеле,
+     * либо отдельный одноразовый запуск `libwdtt.so -diag` при простое).
+     */
+    suspend fun runDeepDiagnostics(
+        rawParams: WdttParams,
+        timeoutMs: Long = 45_000L,
+    ): WdttDiagSessionState = withContext(Dispatchers.IO) {
+        val params = rawParams.copy(deviceId = resolveDeviceId(rawParams.deviceId))
+        if (params.password.isBlank()) {
+            val v = WdttDiagVerdict(
+                code = "config",
+                sev = "error",
+                title = "Не задан пароль подключения",
+                text = "Укажите пароль подключения у выбранного WDTT-сервера.",
+            )
+            return@withContext WdttDiagSessionState(running = false, verdict = v).also {
+                _diagnosticsState.value = it
+            }
+        }
+        if (WdttParamsCodec.parseVkHashes(params.vkHashes).isEmpty()) {
+            val v = WdttDiagVerdict(
+                code = "config",
+                sev = "error",
+                title = "Не заданы VK-хеши звонка",
+                text = "Укажите VK-ссылку или хеш звонка в настройках сервера или в глобальных настройках WDTT.",
+            )
+            return@withContext WdttDiagSessionState(running = false, verdict = v).also {
+                _diagnosticsState.value = it
+            }
+        }
+
+        // Если Go-процесс уже работает — используем встроенный diagWatchdog через файл-триггер.
+        val activeProc = process
+        val activeTrigger = diagTriggerFile
+        if (activeProc != null && activeProc.isAlive && activeTrigger != null) {
+            val prevRun = _diagnosticsState.value?.verdict?.timestampMs ?: 0L
+            _diagnosticsState.value = WdttDiagSessionState(
+                running = true,
+                trigger = "manual",
+                mode = params.connectionMode.cliValue,
+            )
+            if (runCatching { activeTrigger.writeText("1") }.isSuccess) {
+                val deadline = System.currentTimeMillis() + timeoutMs
+                while (System.currentTimeMillis() < deadline) {
+                    val cur = _diagnosticsState.value
+                    if (cur != null && !cur.running && cur.verdict != null && cur.verdict.timestampMs > prevRun) {
+                        return@withContext cur
+                    }
+                    delay(200)
+                }
+                val timedOut = (_diagnosticsState.value ?: WdttDiagSessionState()).copy(
+                    running = false,
+                    verdict = WdttDiagVerdict(
+                        code = "diag_timeout",
+                        sev = "warn",
+                        title = "Диагностика не завершилась вовремя",
+                        text = "Истёк таймаут ожидания ответа от активного процесса WDTT.",
+                    ),
+                )
+                _diagnosticsState.value = timedOut
+                return@withContext timedOut
+            }
+        }
+
+        val binaryPath = appContext.applicationInfo.nativeLibraryDir + "/libwdtt.so"
+        if (!File(binaryPath).exists()) {
+            val v = WdttDiagVerdict(
+                code = "binary_missing",
+                sev = "error",
+                title = "Бинарник libwdtt.so не найден",
+                text = "Не найден исполняемый файл движка WDTT ($binaryPath).",
+            )
+            return@withContext WdttDiagSessionState(running = false, verdict = v).also {
+                _diagnosticsState.value = it
+            }
+        }
+
+        val cmd = WdttParamsCodec.buildCommandLine(binaryPath, params, appContext.cacheDir).toMutableList()
+        val networkDns = NetworkDns.current(appContext)
+        if (networkDns.isNotEmpty()) {
+            cmd.add("-dns-fallback")
+            cmd.add(networkDns.joinToString(","))
+        }
+        cmd.add("-diag")
+
+        _diagnosticsState.value = WdttDiagSessionState(
+            running = true,
+            trigger = "manual",
+            mode = params.connectionMode.cliValue,
+        )
+
+        var diagProc: Process? = null
+        try {
+            val pb = ProcessBuilder(cmd)
+            pb.directory(appContext.filesDir)
+            pb.redirectErrorStream(true)
+            pb.environment()["LD_LIBRARY_PATH"] = appContext.applicationInfo.nativeLibraryDir
+
+            val started = pb.start()
+            diagProc = started
+
+            val readerJob = scope.launch {
+                runCatching {
+                    started.inputStream.bufferedReader().forEachLine { line ->
+                        val lineTrim = line.replace(
+                            Regex("^\\d{4}/\\d{2}/\\d{2}\\s\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?\\s"),
+                            "",
+                        ).trim()
+                        when {
+                            lineTrim.startsWith("DIAG|") -> onDiagnosticsEvent(lineTrim)
+                            lineTrim.startsWith("[ДИАГ]") -> logDiagnosticsLine(lineTrim)
+                            lineTrim.contains("Ошибка", true) || lineTrim.contains("error", true) -> {
+                                emitLog("diag_go_err_${lineTrim.hashCode()}", "[ДИАГ] $lineTrim", 50, isError = true, level = EngineLogLevel.ERROR, rawMessage = lineTrim)
+                            }
+                        }
+                    }
+                }
+            }
+
+            try {
+                withTimeout(timeoutMs) {
+                    while (started.isAlive) {
+                        delay(100)
+                    }
+                }
+            } catch (_: TimeoutCancellationException) {
+                started.destroyForcibly()
+                val cur = _diagnosticsState.value ?: WdttDiagSessionState()
+                val timedOut = cur.copy(
+                    running = false,
+                    verdict = cur.verdict ?: WdttDiagVerdict(
+                        code = "diag_timeout",
+                        sev = "warn",
+                        title = "Таймаут диагностики (${timeoutMs / 1000} с)",
+                        text = "Проверка через VK TURN не успела завершиться за отведённое время.",
+                    ),
+                )
+                _diagnosticsState.value = timedOut
+                return@withContext timedOut
+            }
+
+            withTimeoutOrNull(1_000) { readerJob.join() }
+            val cur = _diagnosticsState.value ?: WdttDiagSessionState()
+            val finished = cur.copy(
+                running = false,
+                verdict = cur.verdict ?: WdttDiagVerdict(
+                    code = "diag_no_verdict",
+                    sev = "warn",
+                    title = "Диагностика завершилась без вердикта",
+                    text = "Код выхода процесса: ${runCatching { started.exitValue() }.getOrDefault(-1)}",
+                ),
+            )
+            _diagnosticsState.value = finished
+            finished
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val cur = _diagnosticsState.value ?: WdttDiagSessionState()
+            val failed = cur.copy(
+                running = false,
+                verdict = WdttDiagVerdict(
+                    code = "diag_exception",
+                    sev = "error",
+                    title = "Ошибка запуска диагностики",
+                    text = e.readableMessage(),
+                ),
+            )
+            _diagnosticsState.value = failed
+            failed
+        } finally {
+            diagProc?.takeIf { it.isAlive }?.destroyForcibly()
+        }
     }
 
     // ==================== Watchdog (перенос строк 1413-1492) ====================
@@ -1736,8 +2043,28 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
 
     // ==================== Вспомогательные ====================
 
-    private fun emitLog(key: String, message: String, weight: Int, isError: Boolean = false) {
-        _logEvents.tryEmit(EngineLogEvent(key = key, message = message, weight = weight, isError = isError))
+    private fun emitLog(
+        key: String,
+        message: String,
+        weight: Int,
+        isError: Boolean = false,
+        level: EngineLogLevel = when {
+            isError -> EngineLogLevel.ERROR
+            weight == 0 -> EngineLogLevel.DEBUG
+            else -> EngineLogLevel.INFO
+        },
+        rawMessage: String = message,
+    ) {
+        _logEvents.tryEmit(
+            EngineLogEvent(
+                key = key,
+                message = message,
+                weight = weight,
+                isError = isError,
+                level = level,
+                rawMessage = rawMessage,
+            ),
+        )
     }
 
     /** Этап подключения в EngineState.Connecting (аналог setConnectionPipelineCurrent). */

@@ -45,6 +45,8 @@ data class ProxySpec(
     val latencyMs: Long? = null,
     val lastCheckedAt: Long? = null,
     val lastError: String? = null,
+    /** Двухбуквенный ISO-3166 код страны (например "DE") для отображения эмодзи-флага. */
+    val countryCode: String = "",
 )
 
 /** Сервер WDTT (совместим с профилем qWDTT/ссылками qwdtt://config). */
@@ -71,6 +73,8 @@ data class WdttServer(
     val latencyMs: Long? = null,
     val lastCheckedAt: Long? = null,
     val lastError: String? = null,
+    /** Двухбуквенный ISO-3166 код страны (например "DE") для отображения эмодзи-флага. */
+    val countryCode: String = "",
 ) {
     /** Конфиг запуска WDTT-движка из модели + глобальные настройки. */
     fun toParams(
@@ -139,6 +143,7 @@ sealed interface ServerEntry {
     val latencyMs: Long?
     val lastCheckedAt: Long?
     val lastError: String?
+    val countryCode: String
 
     data class Wdtt(val server: WdttServer) : ServerEntry {
         override val id get() = server.id
@@ -147,6 +152,7 @@ sealed interface ServerEntry {
         override val latencyMs get() = server.latencyMs
         override val lastCheckedAt get() = server.lastCheckedAt
         override val lastError get() = server.lastError
+        override val countryCode get() = server.countryCode
     }
 
     data class Universal(val server: ProxySpec) : ServerEntry {
@@ -156,6 +162,7 @@ sealed interface ServerEntry {
         override val latencyMs get() = server.latencyMs
         override val lastCheckedAt get() = server.lastCheckedAt
         override val lastError get() = server.lastError
+        override val countryCode get() = server.countryCode
     }
 }
 

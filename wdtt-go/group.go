@@ -15,6 +15,9 @@ const workersPerGroup = 9
 
 const allocateGateInterval = 100 * time.Millisecond
 
+// getCredsFunc позволяет подменять получение TURN-кредов в юнит-тестах.
+var getCredsFunc = GetCreds
+
 // quotaRetryDelay — пауза после «Allocation Quota Reached» (486). Раньше
 // было 30-60 с с первого же раза: при массовом переподключении (сервер
 // вернулся, сменилась сеть) один поток, наткнувшийся на квоту, выпадал на
@@ -71,6 +74,18 @@ func WorkerGroup(
 	waitReady <-chan struct{},
 	signalReady chan<- struct{},
 ) {
+	var signalOnce sync.Once
+	closeSignalReady := func() {
+		if signalReady != nil {
+			signalOnce.Do(func() {
+				close(signalReady)
+			})
+		}
+	}
+	// Гарантируем разблокировку следующей группы при любом раннем выходе
+	// (ошибка GetCreds, отмена ctx, паника), чтобы не было каскадного дедлока.
+	defer closeSignalReady()
+
 	// Каскадный запуск: ждем свою очередь
 	if waitReady != nil {
 		log.Printf("[ГРУППА #%d] Ожидание сигнала от предыдущей группы...", groupID)
@@ -102,7 +117,7 @@ func WorkerGroup(
 	log.Printf("[ГРУППА #%d] Запрос кредов (хеш: %s...)", groupID, shortHash)
 
 	credStreamID := groupID * 100
-	user, pass, turnURLs, err := GetCreds(ctx, hash, credStreamID)
+	user, pass, turnURLs, err := getCredsFunc(ctx, hash, credStreamID)
 	var creds *Credentials
 	if err == nil {
 		creds = &Credentials{User: user, Pass: pass, TurnURLs: turnURLs, CacheStreamID: credStreamID}
@@ -136,7 +151,7 @@ func WorkerGroup(
 		if getVkAuthMode() == "account" {
 			invalidateInjectedTurnCreds(hash)
 		}
-		u, p, urls, refreshErr := GetCreds(ctx, hash, credStreamID)
+		u, p, urls, refreshErr := getCredsFunc(ctx, hash, credStreamID)
 		if refreshErr != nil {
 			log.Printf("[TURN] Не удалось обновить креды после %s: %v", reason, refreshErr)
 			return false
@@ -154,8 +169,11 @@ func WorkerGroup(
 	if signalReady != nil {
 		go func() {
 			delayMs := 500 + rand.Intn(250)
-			time.Sleep(time.Duration(delayMs) * time.Millisecond)
-			close(signalReady)
+			select {
+			case <-time.After(time.Duration(delayMs) * time.Millisecond):
+			case <-ctx.Done():
+			}
+			closeSignalReady()
 			log.Printf("[ГРУППА #%d] Успешный старт! Передача эстафеты следующей группе...", groupID)
 		}()
 	}

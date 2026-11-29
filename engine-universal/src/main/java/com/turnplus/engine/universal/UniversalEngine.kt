@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.VpnService
 import com.turnplus.core.engine.EngineLogEvent
+import com.turnplus.core.engine.EngineLogLevel
 import com.turnplus.core.engine.EngineStartConfig
 import com.turnplus.core.engine.EngineState
 import com.turnplus.core.engine.EngineStats
@@ -12,6 +13,7 @@ import com.turnplus.core.engine.LatencyResult
 import com.turnplus.core.engine.TestOutcome
 import com.turnplus.core.engine.VpnEngine
 import com.turnplus.core.model.ProxySpec
+import com.turnplus.core.tun.TunParams
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -116,12 +118,44 @@ class UniversalEngine private constructor(private val appContext: Context) : Vpn
     @Volatile
     private var running = false
 
+    /** Уровень логирования ядра sing-box / xray (`warn` / `info` / `debug`). */
+    @Volatile
+    var logLevel: String = "info"
+
     override val isRunning: Boolean
         get() = running
 
     /** Передача полной модели сервера перед [start] или [testServer]. */
     fun setTargetServer(spec: ProxySpec) {
         targetServer = spec
+    }
+
+    /** Версия встроенного ядра sing-box (libbox). */
+    fun coreVersion(): String = runCatching {
+        val ver = Libbox.version().trim()
+        val goVer = runCatching { Libbox.goVersion().trim() }.getOrDefault("")
+        when {
+            ver.isNotBlank() && !ver.equals("unknown", ignoreCase = true) ->
+                if (goVer.isNotBlank()) "$ver ($goVer)" else ver
+            goVer.isNotBlank() -> "libbox ($goVer)"
+            else -> "libbox (встроенное)"
+        }
+    }.getOrDefault("libbox (встроенное)")
+
+    /** Проверяет корректность сгенерированной конфигурации sing-box / Xray без запуска VPN. */
+    fun validateConfig(spec: ProxySpec, tun: TunParams = TunParams()): Result<String> = runCatching {
+        ensureLibboxSetup()
+        val level = SingBoxConfigBuilder.normalizeLogLevel(logLevel)
+        if (XrayConfigBuilder.requiresXray(spec)) {
+            val xrayJson = XrayConfigBuilder.buildConfig(spec, 10808, tun.dnsServers, level)
+            val bridgeJson = SingBoxConfigBuilder.buildSocksBridgeTunnelConfig(10808, tun, level)
+            Libbox.checkConfig(bridgeJson)
+            "Конфиг sing-box + Xray XHTTP валиден (${xrayJson.length + bridgeJson.length} Б)"
+        } else {
+            val configJson = SingBoxConfigBuilder.buildTunnelConfig(spec, tun, level)
+            Libbox.checkConfig(configJson)
+            "Конфиг sing-box валиден (${configJson.length} Б)"
+        }
     }
 
     override suspend fun start(config: EngineStartConfig): Result<Unit> = lifecycleMutex.withLock {
@@ -150,17 +184,31 @@ class UniversalEngine private constructor(private val appContext: Context) : Vpn
         return@withLock withContext(Dispatchers.IO) {
             try {
                 ensureLibboxSetup()
+                val effectiveLogLevel = SingBoxConfigBuilder.normalizeLogLevel(logLevel)
+                emitLog(
+                    "singbox-prepare",
+                    "Подготовка конфигурации sing-box (${spec.protocolLabel}, log=$effectiveLogLevel)",
+                    weight = 20,
+                    level = EngineLogLevel.INFO,
+                )
 
                 val configJson = if (XrayConfigBuilder.requiresXray(spec)) {
                     _state.value = EngineState.Connecting("Запуск ядра Xray (XHTTP)…")
+                    emitLog("xray-start", "Запуск локального моста Xray (XHTTP)", weight = 25, level = EngineLogLevel.INFO)
                     val socksPort = findFreePort()
-                    val xrayJson = XrayConfigBuilder.buildConfig(spec, socksPort, universal.tun.dnsServers)
-                    xrayProcess = XrayProcessRunner.start(appContext, xrayJson, socksPort) { line, isErr ->
-                        emitLog("xray", line, weight = if (isErr) 70 else 15, isError = isErr)
+                    val xrayJson = XrayConfigBuilder.buildConfig(spec, socksPort, universal.tun.dnsServers, effectiveLogLevel)
+                    xrayProcess = XrayProcessRunner.start(appContext, xrayJson, socksPort) { line, lvl ->
+                        val w = when (lvl) {
+                            EngineLogLevel.ERROR -> 85
+                            EngineLogLevel.WARN -> 50
+                            EngineLogLevel.DEBUG -> 0
+                            else -> 15
+                        }
+                        emitLog("xray", line, weight = w, isError = lvl == EngineLogLevel.ERROR, level = lvl)
                     }
-                    SingBoxConfigBuilder.buildSocksBridgeTunnelConfig(socksPort, universal.tun)
+                    SingBoxConfigBuilder.buildSocksBridgeTunnelConfig(socksPort, universal.tun, effectiveLogLevel)
                 } else {
-                    SingBoxConfigBuilder.buildTunnelConfig(spec, universal.tun)
+                    SingBoxConfigBuilder.buildTunnelConfig(spec, universal.tun, effectiveLogLevel)
                 }
                 Libbox.checkConfig(configJson)
 
@@ -183,7 +231,7 @@ class UniversalEngine private constructor(private val appContext: Context) : Vpn
                     override fun triggerNativeCrash() = Unit
                     override fun writeDebugMessage(message: String?) {
                         if (!message.isNullOrBlank()) {
-                            emitLog("singbox-debug", message, weight = 10, isError = false)
+                            emitLog("singbox-debug", message, weight = 0, level = EngineLogLevel.DEBUG)
                         }
                     }
                 }
@@ -199,10 +247,10 @@ class UniversalEngine private constructor(private val appContext: Context) : Vpn
                 running = true
                 _state.value = EngineState.Connected
                 emitLog(
-                    "universal-start",
-                    "Universal VPN запущен: ${spec.protocolLabel} ${spec.name}",
+                    "singbox-start",
+                    "sing-box запущен: ${spec.protocolLabel} ${spec.name}",
                     weight = 50,
-                    isError = false,
+                    level = EngineLogLevel.SUCCESS,
                 )
                 Result.success(Unit)
             } catch (e: CancellationException) {
@@ -210,7 +258,7 @@ class UniversalEngine private constructor(private val appContext: Context) : Vpn
                 throw e
             } catch (e: Exception) {
                 val msg = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
-                emitLog("universal-start-err", "Ошибка запуска Universal VPN: $msg", weight = 90, isError = true)
+                emitLog("singbox-start-err", "Ошибка запуска sing-box: $msg", weight = 90, isError = true, level = EngineLogLevel.ERROR)
                 stopInternal(emitStopped = false)
                 _state.value = EngineState.Failed(msg, fatal = false)
                 Result.failure(e)
@@ -370,24 +418,34 @@ class UniversalEngine private constructor(private val appContext: Context) : Vpn
     }
 
     private fun ensureLibboxSetup() {
-        if (libboxInitialized) return
+        val isDebug = SingBoxConfigBuilder.normalizeLogLevel(logLevel) == "debug"
+        if (libboxInitialized) {
+            runCatching {
+                val opts = buildSetupOptions(isDebug)
+                Libbox.reloadSetupOptions(opts)
+            }
+            return
+        }
         synchronized(setupLock) {
             if (libboxInitialized) return
-            val baseDir = File(appContext.filesDir, "libbox").apply { mkdirs() }
-            val workDir = File(baseDir, "working").apply { mkdirs() }
-            val tempDir = File(appContext.cacheDir, "libbox_tmp").apply { mkdirs() }
-            val opts = SetupOptions().apply {
-                basePath = baseDir.absolutePath
-                workingPath = workDir.absolutePath
-                tempPath = tempDir.absolutePath
-                fixAndroidStack = true
-                logMaxLines = 500L
-                debug = false
-                oomKillerDisabled = true
-            }
-            Libbox.setup(opts)
+            Libbox.setup(buildSetupOptions(isDebug))
             Libbox.setLocale(Locale.getDefault().toLanguageTag())
             libboxInitialized = true
+        }
+    }
+
+    private fun buildSetupOptions(debugEnabled: Boolean): SetupOptions {
+        val baseDir = File(appContext.filesDir, "libbox").apply { mkdirs() }
+        val workDir = File(baseDir, "working").apply { mkdirs() }
+        val tempDir = File(appContext.cacheDir, "libbox_tmp").apply { mkdirs() }
+        return SetupOptions().apply {
+            basePath = baseDir.absolutePath
+            workingPath = workDir.absolutePath
+            tempPath = tempDir.absolutePath
+            fixAndroidStack = true
+            logMaxLines = 500L
+            debug = debugEnabled
+            oomKillerDisabled = true
         }
     }
 
@@ -425,8 +483,26 @@ class UniversalEngine private constructor(private val appContext: Context) : Vpn
                     val entry = messageList.next() ?: continue
                     val msg = entry.message.orEmpty()
                     if (msg.isNotBlank()) {
-                        val isErr = entry.level <= 2 // Error/Fatal в sing-box log levels
-                        emitLog("singbox", msg, weight = if (isErr) 70 else 20, isError = isErr)
+                        // sing-box log levels: 0=Panic, 1=Fatal, 2=Error, 3=Warn, 4=Info, 5=Debug, 6=Trace
+                        val lvl = when (entry.level) {
+                            0, 1, 2 -> EngineLogLevel.ERROR
+                            3 -> EngineLogLevel.WARN
+                            4 -> EngineLogLevel.INFO
+                            else -> EngineLogLevel.DEBUG
+                        }
+                        val w = when (lvl) {
+                            EngineLogLevel.ERROR -> 90
+                            EngineLogLevel.WARN -> 50
+                            EngineLogLevel.INFO -> 20
+                            else -> 0
+                        }
+                        emitLog(
+                            key = "singbox_${entry.level}_${msg.take(24).hashCode()}",
+                            message = msg,
+                            weight = w,
+                            isError = lvl == EngineLogLevel.ERROR,
+                            level = lvl,
+                        )
                     }
                 }
             }
@@ -452,8 +528,24 @@ class UniversalEngine private constructor(private val appContext: Context) : Vpn
         }
     }
 
-    private fun emitLog(key: String, message: String, weight: Int, isError: Boolean) {
-        _logEvents.tryEmit(EngineLogEvent(key = key, message = message, weight = weight, isError = isError))
+    private fun emitLog(
+        key: String,
+        message: String,
+        weight: Int,
+        isError: Boolean = false,
+        level: EngineLogLevel = if (isError) EngineLogLevel.ERROR else if (weight == 0) EngineLogLevel.DEBUG else EngineLogLevel.INFO,
+        rawMessage: String = message,
+    ) {
+        _logEvents.tryEmit(
+            EngineLogEvent(
+                key = key,
+                message = message,
+                weight = weight,
+                isError = isError,
+                level = level,
+                rawMessage = rawMessage,
+            ),
+        )
     }
 
     private fun findFreePort(): Int =

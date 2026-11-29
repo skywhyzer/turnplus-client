@@ -70,10 +70,13 @@ data class ManagedVpsServer(
     val binaryUrl: String = DEFAULT_BINARY_URL,
     val uploadViaPhone: Boolean = false,
     val clientServerId: String = "",
+    val serverVersion: String = "",
+    val countryCode: String = "",
     val lastDeployedAt: Long = 0L,
     val lastDeployStatus: String = "",
 ) {
     companion object {
+        const val BUNDLED_SERVER_VERSION = "0.2.0"
         const val DEFAULT_BINARY_URL =
             "https://github.com/skywhyzer/turnplus-server/releases/latest/download/turnplus-server-linux-{arch}"
     }
@@ -118,6 +121,8 @@ class ManagedServersStore(context: Context) {
         private fun binUrlKey(id: String) = stringPreferencesKey("vps_bin_url_$id")
         private fun uploadViaPhoneKey(id: String) = booleanPreferencesKey("vps_upload_via_phone_$id")
         private fun clientServerIdKey(id: String) = stringPreferencesKey("vps_client_srv_id_$id")
+        private fun serverVersionKey(id: String) = stringPreferencesKey("vps_server_version_$id")
+        private fun countryCodeKey(id: String) = stringPreferencesKey("vps_country_code_$id")
         private fun lastDeployedKey(id: String) = longPreferencesKey("vps_last_deployed_$id")
         private fun lastStatusKey(id: String) = stringPreferencesKey("vps_last_status_$id")
 
@@ -162,7 +167,7 @@ class ManagedServersStore(context: Context) {
                 sshPrivKey(id), sshKeyPassKey(id), sshKeyNameKey(id),
                 ownerPassKey(id), vkHashesKey(id), dns1Key(id), dns2Key(id),
                 adminTokenKey(id), adminPinKey(id), diagKeyKey(id),
-                binSourceKey(id), binUrlKey(id), clientServerIdKey(id), lastStatusKey(id),
+                binSourceKey(id), binUrlKey(id), clientServerIdKey(id), serverVersionKey(id), countryCodeKey(id), lastStatusKey(id),
             ).forEach { prefs.remove(it) }
             listOf(
                 sshPortKey(id), dtlsPortKey(id), wgPortKey(id),
@@ -210,6 +215,8 @@ class ManagedServersStore(context: Context) {
             ?: ManagedVpsServer.DEFAULT_BINARY_URL,
         uploadViaPhone = prefs[uploadViaPhoneKey(id)] ?: false,
         clientServerId = prefs[clientServerIdKey(id)] ?: "",
+        serverVersion = prefs[serverVersionKey(id)] ?: "",
+        countryCode = prefs[countryCodeKey(id)] ?: "",
         lastDeployedAt = prefs[lastDeployedKey(id)] ?: 0L,
         lastDeployStatus = prefs[lastStatusKey(id)] ?: "",
     )
@@ -241,6 +248,8 @@ class ManagedServersStore(context: Context) {
         prefs[binUrlKey(id)] = s.binaryUrl
         prefs[uploadViaPhoneKey(id)] = s.uploadViaPhone
         prefs[clientServerIdKey(id)] = s.clientServerId
+        prefs[serverVersionKey(id)] = s.serverVersion
+        prefs[countryCodeKey(id)] = s.countryCode.uppercase()
         prefs[lastDeployedKey(id)] = s.lastDeployedAt
         prefs[lastStatusKey(id)] = s.lastDeployStatus
     }

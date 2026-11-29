@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-#  TURNPLUS Server Engine вЂ” Universal VPS Installer / Updater
+#  TURNPLUS Server Engine — Universal VPS Installer / Updater
 #  Supports: Debian 11+, Ubuntu 20.04+, RHEL/Rocky/Alma/Fedora, Arch Linux
 # ==============================================================================
 set -uo pipefail
@@ -78,7 +78,7 @@ detect_os() {
 }
 
 install_prerequisites() {
-    prog 0.12 "РЈСЃС‚Р°РЅРѕРІРєР° Р·Р°РІРёСЃРёРјРѕСЃС‚РµР№..."
+    prog 0.12 "Установка зависимостей..."
     case "$PKG_MGR" in
         apt)
             export DEBIAN_FRONTEND=noninteractive
@@ -109,7 +109,7 @@ detect_wan_interface() {
 }
 
 setup_sysctl() {
-    prog 0.25 "РќР°СЃС‚СЂРѕР№РєР° СЃРµС‚Рё Рё BBR..."
+    prog 0.25 "Настройка сети и BBR..."
     mkdir -p /etc/sysctl.d
     cat > /etc/sysctl.d/99-turnplus.conf << 'SYSEOF'
 net.ipv4.ip_forward = 1
@@ -133,7 +133,7 @@ fw_add_rule() {
 }
 
 setup_firewall() {
-    prog 0.40 "РќР°СЃС‚СЂРѕР№РєР° firewall Рё NAT..."
+    prog 0.40 "Настройка firewall и NAT..."
     command -v iptables >/dev/null 2>&1 || { log_warn "iptables not found, skipping firewall rules"; return 0; }
 
     fw_add_rule filter INPUT -p tcp --dport "$SSH_PORT" -m comment --comment "$IPT_COMMENT" -j ACCEPT
@@ -165,7 +165,7 @@ setup_firewall() {
 
 install_binary() {
     local arch="$1"
-    prog 0.55 "РЈСЃС‚Р°РЅРѕРІРєР° turnplus-server ($arch)..."
+    prog 0.55 "Установка turnplus-server ($arch)..."
 
     if [ -s /tmp/turnplus-server ]; then
         chmod +x /tmp/turnplus-server
@@ -202,7 +202,7 @@ install_binary() {
 }
 
 setup_config_and_secrets() {
-    prog 0.70 "РќР°СЃС‚СЂРѕР№РєР° РєР»СЋС‡РµР№ Рё TLS..."
+    prog 0.70 "Настройка ключей и TLS..."
     mkdir -p "$CONFIG_DIR"
     chmod 0700 "$CONFIG_DIR"
 
@@ -236,7 +236,7 @@ setup_config_and_secrets() {
 }
 
 setup_systemd_service() {
-    prog 0.82 "РќР°СЃС‚СЂРѕР№РєР° systemd СЃРµСЂРІРёСЃР°..."
+    prog 0.82 "Настройка systemd сервиса..."
     # Stop legacy wdtt service if present to avoid port/interface conflicts
     if systemctl list-unit-files wdtt.service >/dev/null 2>&1; then
         systemctl stop wdtt 2>/dev/null || true
@@ -275,7 +275,7 @@ SVCEOF
 }
 
 start_service() {
-    prog 0.92 "Р—Р°РїСѓСЃРє СЃРµСЂРІРµСЂР°..."
+    prog 0.92 "Запуск сервера..."
     systemctl restart "$SERVICE_NAME"
     sleep 2
     local status
@@ -291,7 +291,13 @@ start_service() {
         echo "TURNPLUS_DIAG_KEY|$dk"
     fi
 
-    prog 1.0 "Р“РѕС‚РѕРІРѕ!"
+    local srv_ver
+    srv_ver=$("$BIN_PATH" -version 2>/dev/null | awk '{print $2}' || true)
+    if [ -n "$srv_ver" ]; then
+        echo "TURNPLUS_VERSION|$srv_ver"
+    fi
+
+    prog 1.0 "Готово!"
     echo "TURNPLUS_DEPLOY_OK"
 }
 
@@ -304,7 +310,7 @@ do_status() {
 }
 
 do_uninstall() {
-    prog 0.20 "РћСЃС‚Р°РЅРѕРІРєР° СЃРµСЂРІРёСЃР°..."
+    prog 0.20 "Остановка сервиса..."
     systemctl stop "$SERVICE_NAME" 2>/dev/null || true
     systemctl disable "$SERVICE_NAME" 2>/dev/null || true
     rm -f "/etc/systemd/system/${SERVICE_NAME}.service"
@@ -313,7 +319,7 @@ do_uninstall() {
     ip link del "$WG_IFACE" 2>/dev/null || true
     ip link del "$RAW_IFACE" 2>/dev/null || true
 
-    prog 0.60 "РћС‡РёСЃС‚РєР° РїСЂР°РІРёР» Рё С„Р°Р№Р»РѕРІ..."
+    prog 0.60 "Очистка правил и файлов..."
     if command -v iptables >/dev/null 2>&1; then
         for table in filter nat mangle; do
             iptables -t "$table" -S 2>/dev/null | grep "$IPT_COMMENT" | sed 's/^-A /-D /' | while read -r rule; do
@@ -322,7 +328,7 @@ do_uninstall() {
         done
     fi
     rm -f "$BIN_PATH" /etc/sysctl.d/99-turnplus.conf
-    prog 1.0 "РЈРґР°Р»РµРЅРѕ"
+    prog 1.0 "Удалено"
     echo "TURNPLUS_UNINSTALL_OK"
 }
 

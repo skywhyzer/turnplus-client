@@ -27,6 +27,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Bolt
+import androidx.compose.material.icons.outlined.BugReport
 import androidx.compose.material.icons.outlined.CloudUpload
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.PowerSettingsNew
@@ -37,6 +38,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -67,18 +69,25 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.turnplus.app.deploy.ManagedServersStore
+import com.turnplus.app.servers.GeoIpResolver
 import com.turnplus.app.servers.ServerRegistry
 import com.turnplus.app.settings.AppSettings
 import com.turnplus.app.subscription.SubscriptionRepository
 import com.turnplus.app.subscription.normalizeVkHashes
 import com.turnplus.app.tunnel.ConnectionManager
 import com.turnplus.app.tunnel.TunnelService
+import com.turnplus.app.ui.diagnostics.DiagnosticReportDialog
 import com.turnplus.app.ui.theme.TurnplusColors
 import com.turnplus.core.engine.EngineState
 import com.turnplus.core.model.AppMode
 import com.turnplus.core.model.ProxyProtocol
 import com.turnplus.core.model.ServerEntry
 import com.turnplus.core.model.WdttServer
+import com.turnplus.core.model.formatServerTitle
+import com.turnplus.core.model.hasLeadingFlagEmoji
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 
@@ -126,6 +135,7 @@ fun HomeScreen(
     var autoSelecting by remember { mutableStateOf(false) }
     var serverHint by remember { mutableStateOf<String?>(null) }
     var editingWdtt by remember { mutableStateOf<WdttServer?>(null) }
+    var showErrorReportDialog by remember { mutableStateOf(false) }
 
     val statusColor: Color = when (engineState) {
         EngineState.Connected -> TurnplusColors.terminalGreen
@@ -165,6 +175,37 @@ fun HomeScreen(
     val manualServers = remember(visibleServers) { visibleServers.filter { it.subscriptionId == null } }
     val bySubscription = remember(visibleServers) {
         visibleServers.filter { it.subscriptionId != null }.groupBy { it.subscriptionId!! }
+    }
+    val selectedEntry = remember(visibleServers, allServers, activeSelectedId, ui.selectedServerName) {
+        visibleServers.firstOrNull { it.id == activeSelectedId }
+            ?: allServers.firstOrNull { it.displayName == ui.selectedServerName }
+    }
+
+    // Автоматически определяем и кэшируем код страны для серверов без флага.
+    val missingCountryKey = remember(allServers) {
+        allServers.filter { it.countryCode.isBlank() && !hasLeadingFlagEmoji(it.displayName) }
+            .joinToString(",") { it.id }
+    }
+    LaunchedEffect(missingCountryKey) {
+        val pending = allServers.filter { it.countryCode.isBlank() && !hasLeadingFlagEmoji(it.displayName) }
+        if (pending.isEmpty()) return@LaunchedEffect
+        val resolved = coroutineScope {
+            pending.chunked(6).flatMap { batch ->
+                batch.map { entry ->
+                    async {
+                        val host = when (entry) {
+                            is ServerEntry.Wdtt -> entry.server.peer
+                            is ServerEntry.Universal -> entry.server.host
+                        }
+                        val cc = GeoIpResolver.resolveCountryCode(host)
+                        if (cc.isNotEmpty()) entry.id to cc else null
+                    }
+                }.awaitAll().filterNotNull()
+            }.toMap()
+        }
+        if (resolved.isNotEmpty()) {
+            registry.updateCountryCodes(resolved)
+        }
     }
 
     fun selectServer(entry: ServerEntry) {
@@ -275,7 +316,7 @@ fun HomeScreen(
                                     }
                                 },
                                 shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
-                            ) { Text("Universal", maxLines = 1, softWrap = false) }
+                            ) { Text("sing-box", maxLines = 1, softWrap = false) }
                         }
                     }
                 }
@@ -308,7 +349,9 @@ fun HomeScreen(
                                     color = statusColor,
                                 )
                                 Text(
-                                    text = ui.selectedServerName.ifBlank { "Сервер не выбран" },
+                                    text = selectedEntry?.let {
+                                        formatServerTitle(it.displayName, it.countryCode, it.id)
+                                    } ?: ui.selectedServerName.ifBlank { "Сервер не выбран" },
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,
@@ -353,6 +396,31 @@ fun HomeScreen(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = TurnplusColors.terminalRed,
                             )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                OutlinedButton(
+                                    onClick = onOpenDiagnostics,
+                                    modifier = Modifier.weight(1f),
+                                    shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                ) {
+                                    Icon(Icons.Outlined.Speed, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Диагностика", style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                                }
+                                OutlinedButton(
+                                    onClick = { showErrorReportDialog = true },
+                                    modifier = Modifier.weight(1f),
+                                    shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                ) {
+                                    Icon(Icons.Outlined.BugReport, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Отчёт", style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                                }
+                            }
                         }
 
                         val activeWdtt = (visibleServers.firstOrNull { it.id == activeSelectedId } as? ServerEntry.Wdtt)?.server
@@ -384,7 +452,7 @@ fun HomeScreen(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
                                 StatTile(
-                                    label = "Воркеры",
+                                    label = if (mode == AppMode.WDTT) "Воркеры" else "Соединения",
                                     value = stats?.activeWorkers?.toString() ?: "—",
                                     modifier = Modifier.weight(1f),
                                 )
@@ -469,7 +537,7 @@ fun HomeScreen(
                             modifier = Modifier.padding(16.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            val modeLabel = if (mode == AppMode.WDTT) "WDTT" else "Universal"
+                            val modeLabel = if (mode == AppMode.WDTT) "WDTT" else "sing-box"
                             Text(
                                 text = if (allServers.isEmpty()) {
                                     "Серверов пока нет. Добавьте подписку, чтобы начать работу."
@@ -589,6 +657,7 @@ fun HomeScreen(
                 },
             )
         }
+        var editWorkers by remember(target.id) { mutableStateOf(target.workersPerHash.coerceIn(9, 162)) }
         AlertDialog(
             onDismissRequest = { editingWdtt = null },
             title = { Text("Настройки сервера WDTT") },
@@ -609,6 +678,25 @@ fun HomeScreen(
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
+                    Text(
+                        text = "Потоков (воркеров)",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(9, 18, 27, 36).forEach { count ->
+                            FilterChip(
+                                selected = editWorkers == count,
+                                onClick = { editWorkers = count },
+                                label = { Text(count.toString()) },
+                            )
+                        }
+                    }
+                    Text(
+                        text = "На 1 VK-хеш работает до 27 потоков; 36 требует от 2 хешей.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
             },
             confirmButton = {
@@ -618,6 +706,7 @@ fun HomeScreen(
                         val updated = target.copy(
                             name = editName.trim().ifBlank { target.name },
                             vkHashes = normalized,
+                            workersPerHash = editWorkers,
                         )
                         editingWdtt = null
                         scope.launch {
@@ -628,7 +717,7 @@ fun HomeScreen(
                             }?.let { m ->
                                 managedStore.upsert(m.copy(name = updated.name, vkHashes = normalized))
                             }
-                            serverHint = if (normalized.isNotBlank()) "VK-хеш сохранён" else "Сервер обновлён"
+                            serverHint = if (normalized.isNotBlank()) "Настройки сохранены ($editWorkers потоков)" else "Сервер обновлён"
                         }
                     },
                 ) { Text("Сохранить") }
@@ -636,6 +725,16 @@ fun HomeScreen(
             dismissButton = {
                 TextButton(onClick = { editingWdtt = null }) { Text("Отмена") }
             },
+        )
+    }
+
+    if (showErrorReportDialog) {
+        val errMsg = (engineState as? EngineState.Failed)?.message ?: ui.lastErrorMessage.orEmpty()
+        DiagnosticReportDialog(
+            context = context,
+            triggerReason = if (errMsg.isNotBlank()) "Ошибка подключения: $errMsg" else "Ошибка подключения",
+            onDismiss = { showErrorReportDialog = false },
+            onFeedback = { msg -> serverHint = msg },
         )
     }
 }
@@ -733,7 +832,7 @@ private fun CompactServerCard(
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 Text(
-                    text = entry.displayName.ifBlank { entry.id },
+                    text = formatServerTitle(entry.displayName, entry.countryCode, entry.id),
                     style = MaterialTheme.typography.bodyLarge,
                     fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                     maxLines = 1,

@@ -8,6 +8,7 @@ import com.jcraft.jsch.ChannelSftp
 import com.jcraft.jsch.JSch
 import com.jcraft.jsch.Session
 import com.turnplus.app.logging.AppLogger
+import com.turnplus.app.servers.GeoIpResolver
 import com.turnplus.app.servers.ServerRegistry
 import com.turnplus.app.settings.AppSettings
 import com.turnplus.app.subscription.normalizeVkHashes
@@ -87,6 +88,23 @@ object SshDeployer {
 
     fun hasAnyBundledBinary(context: Context): Boolean =
         hasBundledBinary(context, "amd64") || hasBundledBinary(context, "arm64")
+
+    /** Возвращает последнюю версию релиза turnplus-server на GitHub (без префикса 'v'), либо null при ошибке сети. */
+    suspend fun fetchLatestReleaseVersion(): String? = withContext(Dispatchers.IO) {
+        runCatching {
+            val req = Request.Builder()
+                .url("https://api.github.com/repos/skywhyzer/turnplus-server/releases/latest")
+                .header("Accept", "application/vnd.github+json")
+                .get()
+                .build()
+            downloadHttp.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@runCatching null
+                val body = resp.body?.string().orEmpty()
+                val m = Regex(""""tag_name"\s*:\s*"([^"]+)"""").find(body)
+                m?.groupValues?.getOrNull(1)?.trim()?.removePrefix("v")?.removePrefix("V")?.takeIf { it.isNotBlank() }
+            }
+        }.getOrNull()
+    }
 
     private fun isUrlReachable(url: String): Boolean = runCatching {
         val req = Request.Builder().url(url).head().build()
@@ -274,6 +292,7 @@ object SshDeployer {
             sftpUploadBytes(session, adminToken.toByteArray(Charsets.UTF_8), "/tmp/turnplus-admin.token")
             sftpUploadBytes(session, ownerPass.toByteArray(Charsets.UTF_8), "/tmp/turnplus-main.password")
 
+            var usedBundled = false
             var remoteBinaryUrl = ""
             when (server.binarySource) {
                 BinarySourceMode.LOCAL_FILE -> {
@@ -290,30 +309,37 @@ object SshDeployer {
 
                 BinarySourceMode.BUNDLED_ASSET -> {
                     val assetName = "turnplus-server-linux-$arch"
-                    if (!hasBundledBinary(appContext, arch)) {
-                        error("Встроенный бинарник $assetName отсутствует в сборке приложения")
+                    if (hasBundledBinary(appContext, arch)) {
+                        update(0.18f, "Загрузка встроенного $assetName (v${ManagedVpsServer.BUNDLED_SERVER_VERSION}) на VPS...")
+                        appContext.assets.open(assetName).use { inp ->
+                            FileOutputStream(tempBinary).use { out -> inp.copyTo(out) }
+                        }
+                        sftpUploadFile(session, tempBinary, "/tmp/turnplus-server")
+                        usedBundled = true
+                    } else {
+                        val resolvedUrl = server.binaryUrl.trim()
+                            .ifBlank { ManagedVpsServer.DEFAULT_BINARY_URL }
+                            .replace("{arch}", arch)
+                        if (server.uploadViaPhone) {
+                            update(0.18f, "Скачивание бинарника ($arch) на телефон...")
+                            val req = Request.Builder().url(resolvedUrl).get().build()
+                            downloadHttp.newCall(req).execute().use { resp ->
+                                if (!resp.isSuccessful) error("Ошибка загрузки бинарника: HTTP ${resp.code}")
+                                val body = resp.body ?: error("Пустой ответ при загрузке бинарника")
+                                FileOutputStream(tempBinary).use { out -> body.byteStream().copyTo(out) }
+                            }
+                            update(0.28f, "Отправка бинарника на VPS по SFTP...")
+                            sftpUploadFile(session, tempBinary, "/tmp/turnplus-server")
+                        } else {
+                            remoteBinaryUrl = resolvedUrl
+                        }
                     }
-                    update(0.18f, "Загрузка встроенного $assetName на VPS...")
-                    appContext.assets.open(assetName).use { inp ->
-                        FileOutputStream(tempBinary).use { out -> inp.copyTo(out) }
-                    }
-                    sftpUploadFile(session, tempBinary, "/tmp/turnplus-server")
                 }
 
                 BinarySourceMode.RELEASE_URL -> {
                     val rawUrl = server.binaryUrl.trim().ifBlank { ManagedVpsServer.DEFAULT_BINARY_URL }
                     val resolvedUrl = rawUrl.replace("{arch}", arch)
-                    val isDefaultUrl = rawUrl == ManagedVpsServer.DEFAULT_BINARY_URL
-                    val bundledAvailable = hasBundledBinary(appContext, arch)
-
-                    if (isDefaultUrl && bundledAvailable && !isUrlReachable(resolvedUrl)) {
-                        val assetName = "turnplus-server-linux-$arch"
-                        update(0.18f, "Релиз по URL ещё не опубликован — используем встроенный $assetName...")
-                        appContext.assets.open(assetName).use { inp ->
-                            FileOutputStream(tempBinary).use { out -> inp.copyTo(out) }
-                        }
-                        sftpUploadFile(session, tempBinary, "/tmp/turnplus-server")
-                    } else if (server.uploadViaPhone) {
+                    if (server.uploadViaPhone) {
                         update(0.18f, "Скачивание бинарника ($arch) на телефон...")
                         val req = Request.Builder().url(resolvedUrl).get().build()
                         downloadHttp.newCall(req).execute().use { resp ->
@@ -358,6 +384,7 @@ object SshDeployer {
             update(0.32f, "Запуск установки на VPS...")
             var adminPin = ""
             var diagKey = ""
+            var deployedVersion = ""
             var deployOk = false
             var scriptError = ""
 
@@ -385,6 +412,10 @@ object SshDeployer {
                         diagKey = line.removePrefix("TURNPLUS_DIAG_KEY|").trim()
                     }
 
+                    line.startsWith("TURNPLUS_VERSION|") -> {
+                        deployedVersion = line.removePrefix("TURNPLUS_VERSION|").trim()
+                    }
+
                     line.startsWith("TURNPLUS_ERROR|") -> {
                         scriptError = line.removePrefix("TURNPLUS_ERROR|").trim()
                         AppLogger.error(SOURCE, scriptError)
@@ -408,6 +439,10 @@ object SshDeployer {
                 error("Деплой не завершился: $reason")
             }
 
+            val finalVersion = deployedVersion.ifBlank {
+                if (usedBundled) ManagedVpsServer.BUNDLED_SERVER_VERSION else server.serverVersion
+            }
+            val resolvedCountry = server.countryCode.ifBlank { GeoIpResolver.resolveCountryCode(server.host) }
             var updated = server.copy(
                 dtlsPort = dtlsPort,
                 wgPort = wgPort,
@@ -416,6 +451,13 @@ object SshDeployer {
                 adminPort = adminPort,
                 adminCertPin = adminPin.ifBlank { server.adminCertPin },
                 diagKey = diagKey.ifBlank { server.diagKey },
+                binarySource = when {
+                    usedBundled -> BinarySourceMode.BUNDLED_ASSET
+                    server.binarySource == BinarySourceMode.BUNDLED_ASSET -> BinarySourceMode.RELEASE_URL
+                    else -> server.binarySource
+                },
+                serverVersion = finalVersion,
+                countryCode = resolvedCountry,
                 lastDeployedAt = System.currentTimeMillis(),
                 lastDeployStatus = "Активен",
             )
@@ -452,6 +494,12 @@ object SshDeployer {
             runCatching { session?.disconnect() }
             activeSession = null
         }
+    }
+
+    /** Извлекает версию сервера из вывода [checkVpsStatus] ("... version=turnplus-server 0.2.0 ..."). */
+    fun extractVersionFromStatus(statusLine: String): String {
+        val m = Regex("""version=turnplus-server\s+([^\s]+)""").find(statusLine)
+        return m?.groupValues?.getOrNull(1)?.trim().orEmpty()
     }
 
     /** Проверяет статус `turnplus-server` на VPS по SSH. */
@@ -539,6 +587,9 @@ object SshDeployer {
         } ?: allExisting.firstOrNull { it.peer.equals(peer, ignoreCase = true) }
 
         val targetId = existing?.id ?: server.clientServerId
+        val resolvedCountry = server.countryCode
+            .ifBlank { existing?.countryCode.orEmpty() }
+            .ifBlank { GeoIpResolver.resolveCountryCode(server.host) }
         val wdtt = WdttServer(
             id = targetId,
             name = server.effectiveName,
@@ -550,6 +601,7 @@ object SshDeployer {
             diagKey = server.diagKey.ifBlank { existing?.diagKey.orEmpty() },
             rawPort = rawPort,
             directPort = directPort,
+            countryCode = resolvedCountry,
         )
         val finalId = if (existing != null) {
             registry.updateWdttServer(wdtt)

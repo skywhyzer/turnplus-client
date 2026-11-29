@@ -92,13 +92,16 @@ class VpnPermissionPendingException :
  */
 object ConnectionManager {
 
-    /** Сводное состояние для UI: режим, движок, сервер, латентность, статистика. */
+    /** Сводное состояние для UI: режим, движок, сервер, латентность, статистика, последняя ошибка. */
     data class UiState(
         val mode: AppMode,
         val engineState: EngineState,
         val selectedServerName: String,
         val latencyMs: Long?,
         val stats: EngineStats?,
+        val lastErrorAtMs: Long? = null,
+        val lastErrorMessage: String? = null,
+        val lastErrorEngine: AppMode? = null,
     )
 
     private const val SOURCE = "ConnectionManager"
@@ -193,11 +196,13 @@ object ConnectionManager {
         _uiState.update { it.copy(mode = mode) }
         if (serverId.isBlank()) {
             AppLogger.warn(SOURCE, "Подключение отклонено: сервер не выбран")
+            recordError(mode, "Сервер не выбран")
             return@withLock Result.failure(IllegalStateException("Сервер не выбран"))
         }
         val entry = registry.byId(serverId)
         if (entry == null) {
             AppLogger.error(SOURCE, "Подключение отклонено: сервер не найден (id=$serverId)")
+            recordError(mode, "Сервер не найден")
             return@withLock Result.failure(IllegalStateException("Сервер не найден"))
         }
 
@@ -209,6 +214,7 @@ object ConnectionManager {
                 AppLogger.warn(SOURCE, "connect: VPN-разрешение не выдано — UI должен показать системный диалог")
                 return@withLock Result.failure(VpnPermissionPendingException())
             }
+            recordError(mode, "Требуется разрешение VPN")
             return@withLock Result.failure(IllegalStateException("Требуется разрешение VPN"))
         }
 
@@ -226,7 +232,7 @@ object ConnectionManager {
             AppMode.UNIVERSAL -> {
                 val proxy = entry as? ServerEntry.Universal
                     ?: return@withLock Result.failure(
-                        IllegalStateException("Сервер «${entry.displayName}» не является прокси Universal"),
+                        IllegalStateException("Сервер «${entry.displayName}» не является сервером sing-box"),
                     )
                 universalSpec = proxy.server
                 val tun = mergeTransport(appContext, settings.tunParams())
@@ -245,25 +251,29 @@ object ConnectionManager {
             AppMode.UNIVERSAL -> {
                 val spec = universalSpec
                     ?: return@withLock Result.failure(
-                        IllegalStateException("UniversalEngine требует ProxySpec перед start"),
+                        IllegalStateException("sing-box требует ProxySpec перед start"),
                     )
-                (engine as UniversalEngine).setTargetServer(spec)
+                val singBoxEngine = engine as UniversalEngine
+                singBoxEngine.logLevel = effectiveSingBoxLogLevel(settings)
+                singBoxEngine.setTargetServer(spec)
             }
         }
 
-        // e) события движка -> AppLogger (уровень по isError; секреты маскирует движок).
+        // e) события движка -> AppLogger + подписка на состояние/статистику ДО start(),
+        // чтобы синхронные ошибки валидации внутри start() сразу попадали в UiState.
         ensureLogCollector(engine, mode)
+        subscribeEngine(engine, mode)
 
-        // f) запуск + подписки состояния.
+        // f) запуск + обновление активного выбора.
         val startResult = engine.start(config)
         if (startResult.isFailure) {
             val err = startResult.exceptionOrNull()?.message ?: "unknown"
-            AppLogger.error(SOURCE, "Движок не запустился: $err")
+            AppLogger.error(SOURCE, "Движок ${modeLabel(mode)} не запустился: $err")
+            recordError(mode, err)
             return@withLock startResult
         }
         activeEngine = engine
         saveActiveSelection(appContext, ActiveSelection(mode, entry.id, entry.displayName))
-        subscribeEngine(engine)
         _uiState.update {
             it.copy(
                 mode = mode,
@@ -273,7 +283,7 @@ object ConnectionManager {
         }
         AppLogger.info(
             SOURCE,
-            "Туннель запущен: режим=${mode.name}, сервер=${entry.displayName}",
+            "Туннель запущен: движок=${modeLabel(mode)}, сервер=${entry.displayName}",
         )
         Result.success(Unit)
     }
@@ -311,17 +321,49 @@ object ConnectionManager {
     /** Снимок активного движка (для FGS/watchdog), без suspend. */
     fun activeEngineSnapshot(): VpnEngine? = activeEngine
 
+    /** Прямой доступ к движкам (для диагностики и сбора версии ядра). */
+    fun wdttEngine(context: Context): WdttEngine = WdttEngine.getInstance(context.applicationContext)
+
+    fun universalEngine(context: Context): UniversalEngine = UniversalEngine.getInstance(context.applicationContext)
+
+    /** Подключает сборщик логов для движка (используется и при диагностике). */
+    fun attachEngineLogs(context: Context, mode: AppMode) {
+        ensureLogCollector(engineFor(mode, context.applicationContext), mode)
+    }
+
+    /** Собирает эффективные параметры WDTT (с fallback на глобальные и сохранённые VK-хеши). */
+    suspend fun buildEffectiveWdttParams(context: Context, server: WdttServer): WdttParams {
+        val appContext = context.applicationContext
+        return buildWdttParams(appContext, AppSettings(appContext), server)
+    }
+
     // ------------------------------------------------------------------
     // Подписки (движки -> UiState; логи -> AppLogger)
     // ------------------------------------------------------------------
 
     /** state/stats активного движка -> UiState; подписка перезапускается на connect. */
-    private fun subscribeEngine(engine: VpnEngine) {
+    private fun subscribeEngine(engine: VpnEngine, mode: AppMode) {
         stateJob?.cancel()
         statsJob?.cancel()
         stateJob = scope.launch {
             engine.state.collect { state ->
-                _uiState.update { it.copy(engineState = state) }
+                _uiState.update { current ->
+                    when (state) {
+                        is EngineState.Failed -> current.copy(
+                            engineState = state,
+                            lastErrorAtMs = System.currentTimeMillis(),
+                            lastErrorMessage = state.message,
+                            lastErrorEngine = mode,
+                        )
+                        EngineState.Connected -> current.copy(
+                            engineState = state,
+                            lastErrorAtMs = null,
+                            lastErrorMessage = null,
+                            lastErrorEngine = null,
+                        )
+                        else -> current.copy(engineState = state)
+                    }
+                }
             }
         }
         statsJob = scope.launch {
@@ -334,19 +376,34 @@ object ConnectionManager {
     /** События движка -> AppLogger; одна подписка на движок на весь процесс. */
     private fun ensureLogCollector(engine: VpnEngine, mode: AppMode) {
         if (logCollectorJobs.containsKey(engine)) return
-        val source = if (mode == AppMode.WDTT) "WDTT" else "Universal"
+        val source = modeLabel(mode)
         val job = scope.launch {
             engine.logEvents.collect { event ->
-                if (event.isError) {
-                    AppLogger.error(source, event.message)
-                } else {
-                    AppLogger.info(source, event.message)
-                }
+                AppLogger.logEngineEvent(source, event)
             }
         }
         // Гонка двух одновременных подписок: побеждает первая.
         val existing = logCollectorJobs.putIfAbsent(engine, job)
         if (existing != null) job.cancel()
+    }
+
+    private fun modeLabel(mode: AppMode): String = if (mode == AppMode.WDTT) "WDTT" else "sing-box"
+
+    private suspend fun effectiveSingBoxLogLevel(settings: AppSettings): String {
+        val explicit = settings.singBoxLogLevel().first()
+        val detailed = settings.detailedLogs().first()
+        return if (detailed && explicit == "info") "debug" else explicit
+    }
+
+    private fun recordError(mode: AppMode, message: String) {
+        _uiState.update {
+            it.copy(
+                engineState = EngineState.Failed(message),
+                lastErrorAtMs = System.currentTimeMillis(),
+                lastErrorMessage = message,
+                lastErrorEngine = mode,
+            )
+        }
     }
 
     /** Запускает фоновую синхронизацию режима и выбранного сервера из настроек. */
@@ -405,6 +462,18 @@ object ConnectionManager {
         val result = testEntry(appContext, settings, entry)
         registry.applyLatency(entry.id, result)
         _uiState.update { it.copy(latencyMs = result.latencyMs) }
+        return result
+    }
+
+    /** Точечная проверка конкретного [ServerEntry] с сохранением результата в реестре. */
+    suspend fun testAllForSingle(context: Context, entry: ServerEntry): LatencyResult {
+        val appContext = context.applicationContext
+        val settings = AppSettings(appContext)
+        val registry = ServerRegistry(appContext)
+        val result = runCatching { testEntry(appContext, settings, entry) }.getOrElse { e ->
+            LatencyResult(TestOutcome.CONFIG_ERROR, null, e.message ?: e.javaClass.simpleName)
+        }
+        registry.applyLatency(entry.id, result)
         return result
     }
 
@@ -478,7 +547,9 @@ object ConnectionManager {
         // UniversalEngine.testServer использует targetSpec (как и start): без
         // него движок вернёт CONFIG_ERROR — ставим перед проверкой.
         if (entry is ServerEntry.Universal) {
-            (engine as UniversalEngine).setTargetServer(entry.server)
+            val sb = engine as UniversalEngine
+            sb.logLevel = effectiveSingBoxLogLevel(settings)
+            sb.setTargetServer(entry.server)
         }
         val result = engine.testServer(config)
         if (result.outcome == TestOutcome.SUCCESS) {
@@ -629,6 +700,11 @@ object ConnectionManager {
             }
         }
         val override = settings.wdttOverrideParams()
+        val effectiveWorkers = if (override.workersOverride > 0) {
+            override.workersOverride
+        } else {
+            server.workersPerHash
+        }
         return server.toParams(
             deviceId = deviceId(context),
             mode = override.connectionMode,
@@ -640,7 +716,10 @@ object ConnectionManager {
             vkAuthMode = override.vkAuthMode,
             vkAnonPath = override.vkAnonPath,
             captchaMode = override.captchaMode,
-        ).copy(vkHashes = vkHashes)
+        ).copy(
+            vkHashes = vkHashes,
+            workersPerHash = effectiveWorkers,
+        )
     }
 
     /**

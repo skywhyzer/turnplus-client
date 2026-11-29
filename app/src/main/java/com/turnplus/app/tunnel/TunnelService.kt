@@ -328,10 +328,10 @@ class TunnelService : Service() {
         AppLogger.warn(SOURCE, "Сеть: все сети потеряны — PAUSE туннеля")
         when (engine) {
             is WdttEngine -> engine.writeGoCommand("PAUSE")
-            // UniversalEngine паузы не имеет — ждём возврата сети без команды.
+            // sing-box паузы не имеет — ждём возврата сети без команды.
             else -> AppLogger.warn(
                 SOURCE,
-                "PAUSE не поддерживается движком Universal — туннель ждёт сеть",
+                "PAUSE не поддерживается движком sing-box — туннель ждёт сеть",
             )
         }
         lastUi?.let { updateNotificationNow(renderStatusText(it)) }
@@ -351,7 +351,7 @@ class TunnelService : Service() {
             null -> Unit
             else -> AppLogger.warn(
                 SOURCE,
-                "RESUME не поддерживается движком Universal",
+                "RESUME не поддерживается движком sing-box",
             )
         }
         lastUi?.let { updateNotificationNow(renderStatusText(it)) }

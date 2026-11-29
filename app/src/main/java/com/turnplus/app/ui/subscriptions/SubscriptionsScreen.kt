@@ -93,7 +93,10 @@ fun SubscriptionsScreen(
         }
     }
 
-    Scaffold(snackbarHost = { SnackbarHost(snackbarHostState) }) { padding ->
+    Scaffold(
+        snackbarHost = { SnackbarHost(snackbarHostState) },
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
+    ) { padding ->
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -168,14 +171,14 @@ fun SubscriptionsScreen(
             ) {
                 ToolButtonCard(
                     title = "Диагностика",
-                    subtitle = "Тест серверов",
+                    subtitle = "Проверка и отчёты",
                     icon = Icons.Outlined.Speed,
                     onClick = onOpenDiagnostics,
                     modifier = Modifier.weight(1f),
                 )
                 ToolButtonCard(
                     title = "Настройки",
-                    subtitle = "WDTT, DNS, фильтры",
+                    subtitle = "WDTT, sing-box, фильтры",
                     icon = Icons.Outlined.Settings,
                     onClick = onOpenSettings,
                     modifier = Modifier.weight(1f),

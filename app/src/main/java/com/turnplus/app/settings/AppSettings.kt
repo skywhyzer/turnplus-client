@@ -129,6 +129,7 @@ class AppSettings(context: Context) {
         private val GO_DNS_PRESET = stringPreferencesKey("go_dns_preset")
         private val VK_ANON_PATH = stringPreferencesKey("vk_anon_path") // vkcalls|legacy
         private val CAPTCHA_MODE = stringPreferencesKey("captcha_mode") // auto|wv|rjs
+        private val WDTT_WORKERS_OVERRIDE = intPreferencesKey("wdtt_workers_override") // 0 = авто, иначе >= 9
 
         // ═══ TUN / split tunneling ═══
         private val APP_FILTER_MODE = stringPreferencesKey("app_filter_mode") // blacklist|whitelist
@@ -139,6 +140,7 @@ class AppSettings(context: Context) {
         // ═══ Логи ═══
         private val LOG_MAX_ENTRIES = intPreferencesKey("log_max_entries")
         private val DETAILED_LOGS = booleanPreferencesKey("detailed_logs")
+        private val SING_BOX_LOG_LEVEL = stringPreferencesKey("sing_box_log_level") // warn|info|debug
 
         // ═══ Поведение ═══
         private val AUTO_CONNECT = booleanPreferencesKey("auto_connect")
@@ -249,6 +251,18 @@ class AppSettings(context: Context) {
         dataStore.edit { prefs -> prefs[CAPTCHA_MODE] = normalizeCaptchaMode(value) }
     }
 
+    /** Переопределение числа воркеров WDTT: 0 = из профиля сервера, иначе 9..162. */
+    fun wdttWorkersOverride(): Flow<Int> = data.map {
+        val raw = it[WDTT_WORKERS_OVERRIDE] ?: 0
+        if (raw <= 0) 0 else raw.coerceIn(9, 162)
+    }
+
+    suspend fun setWdttWorkersOverride(value: Int) {
+        dataStore.edit { prefs ->
+            prefs[WDTT_WORKERS_OVERRIDE] = if (value <= 0) 0 else value.coerceIn(9, 162)
+        }
+    }
+
     // ═══ TUN / split tunneling ═══
 
     /** Фильтр приложений: "blacklist" | "whitelist". По умолчанию "blacklist". */
@@ -297,6 +311,24 @@ class AppSettings(context: Context) {
 
     suspend fun setDetailedLogs(value: Boolean) {
         dataStore.edit { prefs -> prefs[DETAILED_LOGS] = value }
+    }
+
+    /** Уровень логирования ядра sing-box: "warn" | "info" | "debug". По умолчанию "info". */
+    fun singBoxLogLevel(): Flow<String> = data.map {
+        when (it[SING_BOX_LOG_LEVEL]?.trim()?.lowercase()) {
+            "warn" -> "warn"
+            "debug" -> "debug"
+            else -> "info"
+        }
+    }
+
+    suspend fun setSingBoxLogLevel(value: String) {
+        val normalized = when (value.trim().lowercase()) {
+            "warn", "warning" -> "warn"
+            "debug", "trace" -> "debug"
+            else -> "info"
+        }
+        dataStore.edit { prefs -> prefs[SING_BOX_LOG_LEVEL] = normalized }
     }
 
     // ═══ Поведение ═══
@@ -367,6 +399,7 @@ class AppSettings(context: Context) {
             goDns = normalizeGoDnsPreset(prefs[GO_DNS_PRESET]),
             vkAnonPath = normalizeVkAnonPath(prefs[VK_ANON_PATH]),
             captchaMode = normalizeCaptchaMode(prefs[CAPTCHA_MODE]),
+            workersOverride = (prefs[WDTT_WORKERS_OVERRIDE] ?: 0).let { if (it <= 0) 0 else it.coerceIn(9, 162) },
         )
     }
 }
@@ -387,4 +420,6 @@ data class WdttOverrideParams(
     val captchaMode: String,
     /** Режим VK-авторизации; настройка зарезервирована, первая версия — anonymous. */
     val vkAuthMode: String = AppSettings.VK_AUTH_MODE_ANONYMOUS,
+    /** Глобальное переопределение числа воркеров (0 = брать из профиля сервера). */
+    val workersOverride: Int = 0,
 )

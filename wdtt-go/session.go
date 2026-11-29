@@ -481,26 +481,15 @@ func RunSession(
 	sessionErrCh := make(chan error, 1)
 
 	stopConn := context.AfterFunc(sessCtx, func() {
-		_ = activeConn.SetDeadline(time.Now())
+		if tp.RawMode {
+			// В RawMode не сбрасываем write-дедлайн: единственная writer-горутина
+			// сама отправит DISCONNECT_RAW: перед выходом.
+			_ = activeConn.SetReadDeadline(time.Now())
+		} else {
+			_ = activeConn.SetDeadline(time.Now())
+		}
 	})
 	defer stopConn()
-
-	if tp.RawMode {
-		// Транспорт — UDP через TURN, у сервера нет способа узнать о разрыве
-		// соединения кроме таймаута (см. handleConnRaw). Явно сообщаем о
-		// намеренном отключении, чтобы сервер сразу освободил слот в
-		// rawRouter вместо того чтобы ждать простоя — иначе "мёртвые"
-		// соединения от прошлого сеанса засоряют round-robin в downlinkLoop
-		// при быстром переподключении того же устройства.
-		go func() {
-			select {
-			case <-ctx.Done():
-				_ = activeConn.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
-				_, _ = activeConn.Write([]byte("DISCONNECT_RAW:" + deviceID))
-			case <-sessCtx.Done():
-			}
-		}()
-	}
 
 	// Keepalive: prevents TURN allocation timeout and idle disconnect.
 	// Пакет не пишется напрямую в activeConn (это была бы вторая горутина,
@@ -558,6 +547,12 @@ func RunSession(
 		defer proxyWg.Done()
 		defer sessCancel()
 		defer func() {
+			if tp.RawMode && ctx.Err() != nil {
+				// Единая точка записи в activeConn гарантирует отправку DISCONNECT_RAW:
+				// без гонки с обычным Writer и до закрытия соединения.
+				_ = activeConn.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
+				_, _ = activeConn.Write([]byte("DISCONNECT_RAW:" + deviceID))
+			}
 			for {
 				select {
 				case p := <-slot.PrioCh:

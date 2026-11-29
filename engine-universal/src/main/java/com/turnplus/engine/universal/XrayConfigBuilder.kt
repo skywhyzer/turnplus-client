@@ -35,7 +35,7 @@ internal object XrayConfigBuilder {
         spec: ProxySpec,
         socksPort: Int,
         dnsServers: List<String> = listOf(DEFAULT_DNS_PRIMARY, DEFAULT_DNS_SECONDARY),
-        detailedLogs: Boolean = false,
+        logLevel: String = "warning",
     ): String {
         if (spec.protocol != ProxyProtocol.VLESS) {
             throw IllegalArgumentException("Xray-мост поддерживает только VLESS (получен ${spec.protocol})")
@@ -45,11 +45,16 @@ internal object XrayConfigBuilder {
         if (spec.port !in 1..65535) throw IllegalArgumentException("Некорректный порт VLESS: ${spec.port}")
         if (spec.secret.isBlank()) throw IllegalArgumentException("Не указан UUID VLESS-сервера")
 
+        val xrayLogLevel = when (logLevel.trim().lowercase()) {
+            "debug", "trace" -> "debug"
+            "info" -> "info"
+            else -> "warning"
+        }
         val dialHost = resolveDialAddress(host)
         val root = JSONObject()
         root.put(
             "log",
-            JSONObject().put("logLevel", if (detailedLogs) "debug" else "warning"),
+            JSONObject().put("logLevel", xrayLogLevel),
         )
         root.put("dns", buildDns(dnsServers))
         root.put("inbounds", JSONArray().put(buildSocksInbound(socksPort)))

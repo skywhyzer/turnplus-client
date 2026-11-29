@@ -2,6 +2,7 @@
 package com.turnplus.engine.universal
 
 import android.content.Context
+import com.turnplus.core.engine.EngineLogLevel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import java.io.BufferedReader
@@ -59,7 +60,7 @@ internal class XrayProcessRunner private constructor(
             context: Context,
             configJson: String,
             socksPort: Int,
-            onLog: (line: String, isError: Boolean) -> Unit = { _, _ -> },
+            onLog: (line: String, level: EngineLogLevel) -> Unit = { _, _ -> },
         ): XrayProcessRunner {
             val nativeDir = context.applicationInfo.nativeLibraryDir
             val binaryFile = File(nativeDir, BINARY_NAME)
@@ -96,9 +97,15 @@ internal class XrayProcessRunner private constructor(
                                     if (tailLines.size >= MAX_TAIL_LINES) tailLines.removeFirst()
                                     tailLines.addLast(trimmed)
                                 }
-                                val isErr = trimmed.contains("[Error]", ignoreCase = true) ||
-                                    trimmed.contains("Failed to start", ignoreCase = true)
-                                onLog(trimmed, isErr)
+                                val level = when {
+                                    trimmed.contains("[Error]", ignoreCase = true) ||
+                                        trimmed.contains("Failed to start", ignoreCase = true) ||
+                                        trimmed.contains("failed to", ignoreCase = true) -> EngineLogLevel.ERROR
+                                    trimmed.contains("[Warning]", ignoreCase = true) -> EngineLogLevel.WARN
+                                    trimmed.contains("[Debug]", ignoreCase = true) -> EngineLogLevel.DEBUG
+                                    else -> EngineLogLevel.INFO
+                                }
+                                onLog(trimmed, level)
                             }
                         }
                     }

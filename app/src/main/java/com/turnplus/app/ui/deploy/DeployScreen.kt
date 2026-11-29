@@ -89,11 +89,14 @@ import com.turnplus.app.deploy.ServerAccessItem
 import com.turnplus.app.deploy.ServerAdminClient
 import com.turnplus.app.deploy.ServerEngineInfo
 import com.turnplus.app.deploy.SshDeployer
+import com.turnplus.app.servers.GeoIpResolver
 import com.turnplus.app.servers.ServerRegistry
 import com.turnplus.app.settings.AppSettings
 import com.turnplus.app.subscription.parseQwdttUri
 import com.turnplus.app.ui.theme.TurnplusColors
 import com.turnplus.core.model.AppMode
+import com.turnplus.core.model.formatServerTitle
+import com.turnplus.core.model.hasLeadingFlagEmoji
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -119,6 +122,20 @@ fun DeployScreen(
     var editingServer by remember { mutableStateOf<ManagedVpsServer?>(null) }
     var adminServer by remember { mutableStateOf<ManagedVpsServer?>(null) }
     var deleteConfirm by remember { mutableStateOf<ManagedVpsServer?>(null) }
+
+    val missingCountriesKey = remember(servers) {
+        servers.filter { it.host.isNotBlank() && it.countryCode.isBlank() && !hasLeadingFlagEmoji(it.effectiveName) }
+            .joinToString(",") { "${it.id}:${it.host}" }
+    }
+    LaunchedEffect(missingCountriesKey) {
+        servers.filter { it.host.isNotBlank() && it.countryCode.isBlank() && !hasLeadingFlagEmoji(it.effectiveName) }
+            .forEach { srv ->
+                val cc = GeoIpResolver.resolveCountryCode(srv.host)
+                if (cc.isNotEmpty()) {
+                    store.upsert(srv.copy(countryCode = cc))
+                }
+            }
+    }
 
     BackHandler(enabled = subView != DeploySubView.LIST) {
         subView = when (subView) {
@@ -301,13 +318,16 @@ private fun DeployListView(
                                 Spacer(Modifier.width(10.dp))
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = srv.effectiveName,
+                                        text = formatServerTitle(srv.effectiveName, srv.countryCode),
                                         style = MaterialTheme.typography.titleMedium,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                     val sub = buildString {
                                         append("${srv.host}:${srv.sshPort}")
+                                        if (srv.serverVersion.isNotBlank()) {
+                                            append(" · v${srv.serverVersion}")
+                                        }
                                         if (srv.lastDeployedAt > 0L) {
                                             append(" · ")
                                             append(dateFmt.format(Date(srv.lastDeployedAt)))
@@ -396,8 +416,11 @@ private fun DeployEditorView(
     var adminPort by remember(initialServer.id) { mutableStateOf(initialServer.adminPort.toString()) }
     var binarySource by remember(initialServer.id) {
         mutableStateOf(
-            if (initialServer.id.isBlank() && hasBundled) BinarySourceMode.BUNDLED_ASSET
-            else initialServer.binarySource,
+            if (!hasBundled && initialServer.binarySource == BinarySourceMode.BUNDLED_ASSET) {
+                BinarySourceMode.RELEASE_URL
+            } else {
+                initialServer.binarySource
+            },
         )
     }
     var binaryUrl by remember(initialServer.id) { mutableStateOf(initialServer.binaryUrl) }
@@ -409,6 +432,13 @@ private fun DeployEditorView(
     var checkingStatus by remember { mutableStateOf(false) }
     var statusBanner by remember { mutableStateOf<String?>(null) }
     var showUninstallDialog by remember { mutableStateOf(false) }
+    var latestReleaseVer by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(Unit) {
+        if (!hasBundled) {
+            latestReleaseVer = SshDeployer.fetchLatestReleaseVersion()
+        }
+    }
 
     val sshKeyPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
@@ -575,6 +605,54 @@ private fun DeployEditorView(
                 }
             }
 
+            if (server.host.isNotBlank() || hasBundled) {
+                val installedVer = server.serverVersion.trim()
+                val targetVer = if (hasBundled) ManagedVpsServer.BUNDLED_SERVER_VERSION else latestReleaseVer
+                val updateAvailable = !targetVer.isNullOrBlank() && installedVer.isNotBlank() && installedVer != targetVer
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(
+                        1.dp,
+                        if (updateAvailable) TurnplusColors.terminalBlue.copy(alpha = 0.6f)
+                        else MaterialTheme.colorScheme.outlineVariant,
+                    ),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = "Версия на VPS: ${if (installedVer.isNotBlank()) "v$installedVer" else "неизвестна (нажмите «Статус»)"}",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            val subText = when {
+                                hasBundled && updateAvailable ->
+                                    "В приложении доступна новая версия v$targetVer — нажмите «Установить / Обновить»"
+                                hasBundled ->
+                                    "Встроенный бинарник в приложении: v$targetVer"
+                                !latestReleaseVer.isNullOrBlank() && updateAvailable ->
+                                    "На GitHub доступен новый релиз v$latestReleaseVer — нажмите «Установить / Обновить»"
+                                !latestReleaseVer.isNullOrBlank() ->
+                                    "Последний релиз на GitHub: v$latestReleaseVer"
+                                else ->
+                                    "Источник бинарника: GitHub Releases (latest)"
+                            }
+                            Text(
+                                text = subText,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (updateAvailable) TurnplusColors.terminalBlue else MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            }
+
             // ─── Главное: только 3 базовых поля ───
             DeployCard("Быстрая настройка VPS") {
                 OutlinedTextField(
@@ -641,8 +719,8 @@ private fun DeployEditorView(
                         )
                         if (!showAdvanced) {
                             val srcLabel = when (binarySource) {
-                                BinarySourceMode.BUNDLED_ASSET -> "встроенный"
-                                BinarySourceMode.RELEASE_URL -> "URL"
+                                BinarySourceMode.BUNDLED_ASSET -> "встроенный v${ManagedVpsServer.BUNDLED_SERVER_VERSION}"
+                                BinarySourceMode.RELEASE_URL -> "GitHub / URL"
                                 BinarySourceMode.LOCAL_FILE -> "файл"
                             }
                             Text(
@@ -728,7 +806,7 @@ private fun DeployEditorView(
                                 FilterChip(
                                     selected = binarySource == BinarySourceMode.BUNDLED_ASSET,
                                     onClick = { binarySource = BinarySourceMode.BUNDLED_ASSET },
-                                    label = { Text("Встроенный", maxLines = 1) },
+                                    label = { Text("Встроенный (v${ManagedVpsServer.BUNDLED_SERVER_VERSION})", maxLines = 1) },
                                 )
                             }
                             FilterChip(
@@ -915,7 +993,15 @@ private fun DeployEditorView(
                             try {
                                 val model = buildCurrentModel()
                                 SshDeployer.checkVpsStatus(model)
-                                    .onSuccess { statusBanner = "VPS статус: $it" }
+                                    .onSuccess { statusOut ->
+                                        statusBanner = "VPS статус: $statusOut"
+                                        val parsedVer = SshDeployer.extractVersionFromStatus(statusOut)
+                                        if (parsedVer.isNotBlank() && parsedVer != server.serverVersion) {
+                                            val updated = store.upsert(server.copy(serverVersion = parsedVer))
+                                            server = updated
+                                            onSaved(updated)
+                                        }
+                                    }
                                     .onFailure { snackbar.showSnackbar(it.message ?: "Ошибка SSH") }
                             } finally {
                                 checkingStatus = false
@@ -1026,7 +1112,15 @@ private fun ServerAdminView(
         scope.launch {
             try {
                 ServerAdminClient.fetchInfo(server)
-                    .onSuccess { info = it }
+                    .onSuccess { fetched ->
+                        info = fetched
+                        val ver = fetched.version.trim()
+                        if (ver.isNotBlank() && ver != "?" && ver != server.serverVersion) {
+                            runCatching {
+                                ManagedServersStore(context).upsert(server.copy(serverVersion = ver))
+                            }
+                        }
+                    }
                     .onFailure { errorMsg = it.message }
                 ServerAdminClient.listPasswords(server)
                     .onSuccess { items = it }
@@ -1088,15 +1182,21 @@ private fun ServerAdminView(
                 }
             }
 
-            info?.let { st ->
-                DeployCard("Телеметрия движка") {
+            val currentVer = info?.version?.takeIf { it.isNotBlank() && it != "?" } ?: server.serverVersion
+            DeployCard("Телеметрия движка") {
+                Text(
+                    text = if (currentVer.isNotBlank()) {
+                        "Версия сервера: ${info?.engine ?: "turnplus-server"} v$currentVer"
+                    } else {
+                        "Версия сервера: неизвестна"
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                )
+                val st = info
+                if (st != null) {
                     Text(
-                        text = "${st.engine} v${st.version} · аптайм ${formatUptime(st.uptimeSec)}",
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontWeight = FontWeight.Medium,
-                    )
-                    Text(
-                        text = "Онлайн: ${st.activeDevices} (всего ${st.totalDevices}) · Потоки: ${st.activeConns} · RAM: ${st.memAllocBytes / (1024 * 1024)} МБ",
+                        text = "Аптайм: ${formatUptime(st.uptimeSec)} · Онлайн: ${st.activeDevices} (всего ${st.totalDevices}) · Потоки: ${st.activeConns} · RAM: ${st.memAllocBytes / (1024 * 1024)} МБ",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -1107,6 +1207,12 @@ private fun ServerAdminView(
                     )
                     Text(
                         text = "Порты: DTLS ${st.dtlsPort} · Direct ${st.directPort} · Raw ${st.rawPort}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    Text(
+                        text = "Встроенная версия в приложении: v${ManagedVpsServer.BUNDLED_SERVER_VERSION}",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

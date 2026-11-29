@@ -1,6 +1,11 @@
 package main
 
 import (
+	"context"
+	"errors"
+	"net"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -47,5 +52,55 @@ func TestQuotaRetryDelay(t *testing.T) {
 				t.Fatalf("streak %d: delay %v, want [%v, %v)", c.streak, d, c.base, c.base+time.Second)
 			}
 		}
+	}
+}
+
+func TestWorkerGroupCascadeUnblocksWhenFirstGroupGetCredsFails(t *testing.T) {
+	origGetCreds := getCredsFunc
+	defer func() { getCredsFunc = origGetCreds }()
+
+	var group2Entered atomic.Bool
+	getCredsFunc = func(_ context.Context, hash string, _ int) (string, string, []string, error) {
+		if hash == "deadhash" {
+			return "", "", nil, errors.New("call not found")
+		}
+		group2Entered.Store(true)
+		return "", "", nil, errors.New("stop after entry")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	tp := &TurnParams{Hashes: []string{"deadhash", "livehash"}}
+	peer := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 56000}
+	stats := NewStats()
+	var pause int32
+
+	relay1To2 := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	go func() {
+		defer wg.Done()
+		WorkerGroup(ctx, 1, 0, tp, peer, nil, "9000", false, nil, nil, &pause, "dev1", "pass", stats, nil, relay1To2)
+	}()
+	go func() {
+		defer wg.Done()
+		WorkerGroup(ctx, 2, 1, tp, peer, nil, "9000", false, nil, nil, &pause, "dev1", "pass", stats, relay1To2, nil)
+	}()
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(1500 * time.Millisecond):
+		t.Fatal("WorkerGroup cascade deadlocked after group 1 GetCreds failure")
+	}
+	if !group2Entered.Load() {
+		t.Fatal("expected group 2 to execute after group 1 failed GetCreds")
 	}
 }
