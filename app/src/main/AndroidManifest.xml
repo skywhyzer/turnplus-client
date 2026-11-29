@@ -35,6 +35,11 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".vk.VkAuthActivity"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize" />
+
         <!-- FGS-оркестратор туннеля (запуск/стоп/переподключение движков). -->
         <service
             android:name=".tunnel.TunnelService"

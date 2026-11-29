@@ -3,6 +3,7 @@
 
 package com.turnplus.app.ui.deploy
 
+import android.app.Activity
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
@@ -94,6 +95,14 @@ import com.turnplus.app.servers.ServerRegistry
 import com.turnplus.app.settings.AppSettings
 import com.turnplus.app.subscription.parseQwdttUri
 import com.turnplus.app.ui.theme.TurnplusColors
+import com.turnplus.app.vk.VkAuthActivity
+import com.turnplus.app.vk.VkAuthExpiredException
+import com.turnplus.app.vk.VkCallPoolLogic
+import com.turnplus.app.vk.VkCallPoolStore
+import com.turnplus.app.vk.VkCallSource
+import com.turnplus.app.vk.VkOAuthClient
+import com.turnplus.app.vk.VkPoolHealthChecker
+import com.turnplus.app.vk.VkPoolState
 import com.turnplus.core.model.AppMode
 import com.turnplus.core.model.formatServerTitle
 import com.turnplus.core.model.hasLeadingFlagEmoji
@@ -108,6 +117,7 @@ private enum class DeploySubView { LIST, EDITOR, ADMIN }
 fun DeployScreen(
     context: Context,
     onBack: () -> Unit,
+    onOpenVkCalls: () -> Unit = {},
 ) {
     val scope = rememberCoroutineScope()
     val store = remember(context) { ManagedServersStore(context) }
@@ -182,6 +192,7 @@ fun DeployScreen(
                     adminServer = srv
                     subView = DeploySubView.ADMIN
                 },
+                onOpenVkCalls = onOpenVkCalls,
             )
         }
 
@@ -390,9 +401,13 @@ private fun DeployEditorView(
     onBack: () -> Unit,
     onSaved: (ManagedVpsServer) -> Unit,
     onOpenAdmin: (ManagedVpsServer) -> Unit,
+    onOpenVkCalls: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     val hasBundled = remember { SshDeployer.hasAnyBundledBinary(context) }
+    val vkPoolStore = remember(context) { VkCallPoolStore(context) }
+    val vkPoolState by remember(vkPoolStore) { vkPoolStore.state }
+        .collectAsStateWithLifecycle(initialValue = VkPoolState())
 
     var server by remember(initialServer.id) { mutableStateOf(initialServer) }
     var name by remember(initialServer.id) { mutableStateOf(initialServer.name) }
@@ -432,6 +447,9 @@ private fun DeployEditorView(
     var checkingStatus by remember { mutableStateOf(false) }
     var statusBanner by remember { mutableStateOf<String?>(null) }
     var showUninstallDialog by remember { mutableStateOf(false) }
+    var showGeneratePrompt by remember { mutableStateOf(false) }
+    var generatingVkCalls by remember { mutableStateOf(false) }
+    var deployAfterGenerate by remember { mutableStateOf(false) }
     var latestReleaseVer by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(Unit) {
@@ -495,6 +513,87 @@ private fun DeployEditorView(
         server = model
         onSaved(model)
         return model
+    }
+
+    fun startDeploy(overrideHashes: String? = null) {
+        scope.launch {
+            val baseModel = buildCurrentModel()
+            val model = if (overrideHashes != null) baseModel.copy(vkHashes = overrideHashes) else baseModel
+            val res = SshDeployer.deployServer(
+                context = context,
+                inputServer = model,
+                localBinaryUri = pickedBinaryUri,
+                alsoAddToClient = true,
+            )
+            res.onSuccess { updated ->
+                server = updated
+                ownerPassword = updated.ownerPassword
+                onSaved(updated)
+                snackbar.showSnackbar("Сервер установлен и добавлен в клиент")
+            }.onFailure { err ->
+                snackbar.showSnackbar(err.message ?: "Ошибка деплоя")
+            }
+        }
+    }
+
+    fun generatePoolForDeploy(andThenDeploy: Boolean) {
+        if (generatingVkCalls) return
+        generatingVkCalls = true
+        scope.launch {
+            try {
+                val res = VkOAuthClient.createCalls(
+                    context = context,
+                    store = vkPoolStore,
+                    count = VkCallPoolStore.DEFAULT_GENERATE_COUNT,
+                )
+                res.onSuccess { hashes ->
+                    vkPoolStore.addCalls(
+                        hashes = hashes,
+                        source = VkCallSource.GENERATED,
+                        replaceGenerated = false,
+                        autoEnablePool = true,
+                    )
+                    val joined = hashes.take(6).joinToString(",")
+                    vkHashes = joined
+                    generatingVkCalls = false
+                    snackbar.showSnackbar("Создано ${hashes.size} VK-звонков")
+                    launch { VkPoolHealthChecker.checkCalls(context, hashes) }
+                    if (andThenDeploy) {
+                        startDeploy(joined)
+                    }
+                }.onFailure { err ->
+                    generatingVkCalls = false
+                    if (err is VkAuthExpiredException) {
+                        vkPoolStore.disconnectAccount()
+                    }
+                    snackbar.showSnackbar(err.message ?: "Не удалось создать VK-звонки")
+                }
+            } catch (e: Exception) {
+                generatingVkCalls = false
+                snackbar.showSnackbar(e.message ?: "Ошибка генерации VK-звонков")
+            }
+        }
+    }
+
+    val vkAuthLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val shouldDeploy = deployAfterGenerate
+            deployAfterGenerate = false
+            generatePoolForDeploy(andThenDeploy = shouldDeploy)
+        } else {
+            deployAfterGenerate = false
+        }
+    }
+
+    fun triggerGenerateOrAuth(andThenDeploy: Boolean) {
+        if (vkPoolState.account.connected) {
+            generatePoolForDeploy(andThenDeploy = andThenDeploy)
+        } else {
+            deployAfterGenerate = andThenDeploy
+            vkAuthLauncher.launch(VkAuthActivity.createIntent(context))
+        }
     }
 
     Scaffold(
@@ -700,6 +799,52 @@ private fun DeployEditorView(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
+
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (vkPoolState.calls.isEmpty()) {
+                        OutlinedButton(
+                            onClick = { triggerGenerateOrAuth(andThenDeploy = false) },
+                            enabled = !generatingVkCalls && !deployState.isRunning,
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        ) {
+                            if (generatingVkCalls) {
+                                CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                                Spacer(Modifier.width(6.dp))
+                                Text("Создаём 5 звонков…", style = MaterialTheme.typography.labelMedium)
+                            } else {
+                                Icon(Icons.Outlined.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Создать 5 VK-звонков", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                    } else {
+                        val poolHashes = VkCallPoolLogic.selectHashesForSession(vkPoolState.calls)
+                        if (poolHashes.isNotEmpty()) {
+                            OutlinedButton(
+                                onClick = { vkHashes = poolHashes.take(6).joinToString(",") },
+                                enabled = !deployState.isRunning,
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            ) {
+                                Text(
+                                    "Из пула (${vkPoolState.availableCount}/${vkPoolState.totalCount})",
+                                    style = MaterialTheme.typography.labelMedium,
+                                )
+                            }
+                        }
+                    }
+                    TextButton(
+                        onClick = onOpenVkCalls,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                    ) {
+                        Text("Мои VK-звонки", style = MaterialTheme.typography.labelMedium)
+                    }
+                }
 
                 // Сворачиваемая секция дополнительных настроек
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -952,25 +1097,15 @@ private fun DeployEditorView(
             // ─── Кнопки действий ───
             Button(
                 onClick = {
-                    scope.launch {
-                        val model = buildCurrentModel()
-                        val res = SshDeployer.deployServer(
-                            context = context,
-                            inputServer = model,
-                            localBinaryUri = pickedBinaryUri,
-                            alsoAddToClient = true,
-                        )
-                        res.onSuccess { updated ->
-                            server = updated
-                            ownerPassword = updated.ownerPassword
-                            onSaved(updated)
-                            snackbar.showSnackbar("Сервер установлен и добавлен в клиент")
-                        }.onFailure { err ->
-                            snackbar.showSnackbar(err.message ?: "Ошибка деплоя")
-                        }
+                    val hasTypedHashes = vkHashes.isNotBlank()
+                    val hasPoolHashes = vkPoolState.calls.isNotEmpty()
+                    if (!hasTypedHashes && !hasPoolHashes) {
+                        showGeneratePrompt = true
+                    } else {
+                        startDeploy()
                     }
                 },
-                enabled = !deployState.isRunning,
+                enabled = !deployState.isRunning && !generatingVkCalls,
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(50.dp),
@@ -1059,6 +1194,42 @@ private fun DeployEditorView(
                 }
             }
         }
+    }
+
+    if (showGeneratePrompt) {
+        AlertDialog(
+            onDismissRequest = { showGeneratePrompt = false },
+            title = { Text("Создать пул VK-звонков?") },
+            text = {
+                Text(
+                    "У вас пока нет созданных VK-звонков для этого сервера. Сгенерировать пул из 5 звонков через ваш аккаунт VK перед установкой? (У других пользователей останутся свои хеши.)",
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showGeneratePrompt = false
+                        triggerGenerateOrAuth(andThenDeploy = true)
+                    },
+                ) { Text("Создать 5 звонков") }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(
+                        onClick = {
+                            showGeneratePrompt = false
+                            onOpenVkCalls()
+                        },
+                    ) { Text("Мои звонки") }
+                    TextButton(
+                        onClick = {
+                            showGeneratePrompt = false
+                            startDeploy()
+                        },
+                    ) { Text("Без хеша") }
+                }
+            },
+        )
     }
 
     if (showUninstallDialog) {

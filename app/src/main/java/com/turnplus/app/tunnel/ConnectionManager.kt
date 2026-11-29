@@ -15,6 +15,8 @@ import com.turnplus.app.logging.AppLogger
 import com.turnplus.app.servers.ServerRegistry
 import com.turnplus.app.settings.AppSettings
 import com.turnplus.app.subscription.normalizeVkHashes
+import com.turnplus.app.vk.VkCallPoolLogic
+import com.turnplus.app.vk.VkCallPoolStore
 import com.turnplus.core.engine.EngineStartConfig
 import com.turnplus.core.engine.EngineState
 import com.turnplus.core.engine.EngineStats
@@ -32,6 +34,7 @@ import com.turnplus.core.tun.AppFilterMode
 import com.turnplus.core.tun.TunParams
 import com.turnplus.engine.universal.UniversalEngine
 import com.turnplus.engine.wdtt.WdttEngine
+import com.turnplus.engine.wdtt.WdttHashEvent
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -147,6 +150,7 @@ object ConnectionManager {
     private var stateJob: Job? = null
     private var statsJob: Job? = null
     private var modeFlowJob: Job? = null
+    private var hashEventCollectorJob: Job? = null
 
     /** Лог-коллекторы: по одной подписке на движок, живут весь процесс. */
     private val logCollectorJobs = ConcurrentHashMap<VpnEngine, Job>()
@@ -226,7 +230,14 @@ object ConnectionManager {
                     ?: return@withLock Result.failure(
                         IllegalStateException("Сервер «${entry.displayName}» не является WDTT-сервером"),
                     )
-                EngineStartConfig.Wdtt(buildWdttParams(appContext, settings, wdtt.server))
+                val params = try {
+                    buildWdttParams(appContext, settings, wdtt.server, pinSession = true)
+                } catch (e: IllegalStateException) {
+                    val msg = e.message ?: "Не удалось подготовить параметры WDTT"
+                    recordError(mode, msg)
+                    return@withLock Result.failure(e)
+                }
+                EngineStartConfig.Wdtt(params)
             }
 
             AppMode.UNIVERSAL -> {
@@ -262,6 +273,9 @@ object ConnectionManager {
         // e) события движка -> AppLogger + подписка на состояние/статистику ДО start(),
         // чтобы синхронные ошибки валидации внутри start() сразу попадали в UiState.
         ensureLogCollector(engine, mode)
+        if (engine is WdttEngine) {
+            ensureHashEventCollector(appContext, engine)
+        }
         subscribeEngine(engine, mode)
 
         // f) запуск + обновление активного выбора.
@@ -385,6 +399,26 @@ object ConnectionManager {
         // Гонка двух одновременных подписок: побеждает первая.
         val existing = logCollectorJobs.putIfAbsent(engine, job)
         if (existing != null) job.cancel()
+    }
+
+    private fun ensureHashEventCollector(appContext: Context, engine: WdttEngine) {
+        if (hashEventCollectorJob != null) return
+        val poolStore = VkCallPoolStore(appContext)
+        hashEventCollectorJob = scope.launch {
+            engine.hashEvents.collect { ev ->
+                when (ev) {
+                    is WdttHashEvent.Failed -> {
+                        poolStore.markRuntimeFailed(ev.hash, ev.reason)
+                    }
+                    is WdttHashEvent.Switched -> {
+                        poolStore.setActiveSessionHash(ev.toHash)
+                    }
+                    is WdttHashEvent.PoolExhausted -> {
+                        poolStore.setActiveSessionHash(null)
+                    }
+                }
+            }
+        }
     }
 
     private fun modeLabel(mode: AppMode): String = if (mode == AppMode.WDTT) "WDTT" else "sing-box"
@@ -683,9 +717,29 @@ object ConnectionManager {
         context: Context,
         settings: AppSettings,
         server: WdttServer,
+        pinSession: Boolean = false,
     ): WdttParams {
-        var vkHashes = normalizeVkHashes(server.vkHashes)
-            .ifBlank { normalizeVkHashes(settings.globalVkHashes().first()) }
+        val poolStore = VkCallPoolStore(context)
+        val poolState = poolStore.currentState()
+        val poolHashes = if (poolState.usePoolInTurnplus && poolState.calls.isNotEmpty()) {
+            VkCallPoolLogic.selectHashesForSession(poolState.calls)
+        } else {
+            emptyList()
+        }
+
+        var vkHashes = if (poolHashes.isNotEmpty()) {
+            if (pinSession) {
+                poolStore.setActiveSessionHash(poolHashes.first())
+            }
+            poolHashes.take(6).joinToString(",")
+        } else {
+            if (pinSession) {
+                poolStore.setActiveSessionHash(null)
+            }
+            normalizeVkHashes(server.vkHashes)
+                .ifBlank { normalizeVkHashes(settings.globalVkHashes().first()) }
+        }
+
         if (vkHashes.isBlank()) {
             val managedList = ManagedServersStore(context).servers().first()
             val peerHost = server.peer.substringBefore(':').trim()
@@ -698,6 +752,9 @@ object ConnectionManager {
                 vkHashes = recovered
                 ServerRegistry(context).updateWdttServer(server.copy(vkHashes = recovered))
             }
+        }
+        if (vkHashes.isBlank() && poolState.usePoolInTurnplus && poolState.calls.isNotEmpty()) {
+            throw IllegalStateException("В пуле «Мои VK-звонки» нет рабочих звонков — проверьте пул или создайте новые")
         }
         val override = settings.wdttOverrideParams()
         val effectiveWorkers = if (override.workersOverride > 0) {

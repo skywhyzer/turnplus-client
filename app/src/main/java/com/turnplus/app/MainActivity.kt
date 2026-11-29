@@ -49,6 +49,7 @@ import com.turnplus.app.ui.logs.LogsScreen
 import com.turnplus.app.ui.settings.SettingsScreen
 import com.turnplus.app.ui.subscriptions.SubscriptionsScreen
 import com.turnplus.app.ui.theme.TurnplusTheme
+import com.turnplus.app.ui.vk.MyVkCallsScreen
 import com.turnplus.core.engine.EngineState
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -85,6 +86,7 @@ private enum class OverlayScreen {
     DIAGNOSTICS,
     SETTINGS,
     DEPLOY,
+    VK_CALLS,
 }
 
 @Composable
@@ -97,9 +99,24 @@ fun AppScaffold(activity: ComponentActivity) {
     var autoConnectDone by rememberSaveable { mutableStateOf(false) }
     var selectedTab by rememberSaveable { mutableStateOf(MainTab.HOME) }
     var activeOverlay by rememberSaveable { mutableStateOf<OverlayScreen?>(null) }
+    var returnOverlay by rememberSaveable { mutableStateOf<OverlayScreen?>(null) }
+
+    fun openVkCallsFrom(caller: OverlayScreen?) {
+        returnOverlay = caller
+        activeOverlay = OverlayScreen.VK_CALLS
+    }
+
+    fun closeCurrentOverlay() {
+        if (activeOverlay == OverlayScreen.VK_CALLS && returnOverlay != null) {
+            activeOverlay = returnOverlay
+            returnOverlay = null
+        } else {
+            activeOverlay = null
+        }
+    }
 
     BackHandler(enabled = activeOverlay != null) {
-        activeOverlay = null
+        closeCurrentOverlay()
     }
 
     suspend fun connectAndStartService(openLogsIfEnabled: Boolean) {
@@ -160,14 +177,24 @@ fun AppScaffold(activity: ComponentActivity) {
         OverlayScreen.SETTINGS -> {
             SettingsScreen(
                 context = context,
-                onBack = { activeOverlay = null },
+                onBack = { closeCurrentOverlay() },
+                onOpenVkCalls = { openVkCallsFrom(OverlayScreen.SETTINGS) },
             )
         }
 
         OverlayScreen.DEPLOY -> {
             DeployScreen(
                 context = context,
-                onBack = { activeOverlay = null },
+                onBack = { closeCurrentOverlay() },
+                onOpenVkCalls = { openVkCallsFrom(OverlayScreen.DEPLOY) },
+            )
+        }
+
+        OverlayScreen.VK_CALLS -> {
+            MyVkCallsScreen(
+                context = context,
+                onBack = { closeCurrentOverlay() },
+                onUseInTurnplus = { closeCurrentOverlay() },
             )
         }
 
@@ -208,6 +235,7 @@ fun AppScaffold(activity: ComponentActivity) {
                             onOpenSettings = { activeOverlay = OverlayScreen.SETTINGS },
                             onOpenSubscriptions = { selectedTab = MainTab.SUBSCRIPTIONS },
                             onOpenDeploy = { activeOverlay = OverlayScreen.DEPLOY },
+                            onOpenVkCalls = { openVkCallsFrom(null) },
                         )
 
                         MainTab.SUBSCRIPTIONS -> SubscriptionsScreen(

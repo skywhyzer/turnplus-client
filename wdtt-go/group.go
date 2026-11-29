@@ -56,7 +56,7 @@ func workerRetryDelay(attempt int) time.Duration {
 }
 
 // WorkerGroup:
-// Запускает 9 потоков с одними кредами. Ротации нет — работает до смерти воркеров.
+// Запускает 9 потоков с одними кредами. Совместимая обёртка без пула для тестов.
 func WorkerGroup(
 	ctx context.Context,
 	groupID int,
@@ -73,6 +73,31 @@ func WorkerGroup(
 	stats *Stats,
 	waitReady <-chan struct{},
 	signalReady chan<- struct{},
+) {
+	workerGroupWithPool(
+		ctx, groupID, hashIndex, tp, peer, d, localPort,
+		getConfig, configCh, workerIDs, pauseFlag, deviceID, password, stats,
+		waitReady, signalReady, nil,
+	)
+}
+
+func workerGroupWithPool(
+	ctx context.Context,
+	groupID int,
+	hashIndex int,
+	tp *TurnParams,
+	peer *net.UDPAddr,
+	d *Dispatcher,
+	localPort string,
+	getConfig bool,
+	configCh chan<- string,
+	workerIDs []int,
+	pauseFlag *int32,
+	deviceID, password string,
+	stats *Stats,
+	waitReady <-chan struct{},
+	signalReady chan<- struct{},
+	pool *hashPool,
 ) {
 	var signalOnce sync.Once
 	closeSignalReady := func() {
@@ -109,20 +134,36 @@ func WorkerGroup(
 		time.Sleep(1 * time.Second)
 	}
 
-	hash := tp.Hashes[hashIndex%len(tp.Hashes)]
-	shortHash := hash
-	if len(shortHash) > 8 {
-		shortHash = shortHash[:8]
+	var hash string
+	if pool != nil {
+		var ok bool
+		hash, ok = pool.pickForGroup(hashIndex)
+		if !ok {
+			markDiagCredsFailed()
+			return
+		}
+	} else {
+		hash = tp.Hashes[hashIndex%len(tp.Hashes)]
 	}
-	log.Printf("[ГРУППА #%d] Запрос кредов (хеш: %s...)", groupID, shortHash)
 
 	credStreamID := groupID * 100
-	user, pass, turnURLs, err := getCredsFunc(ctx, hash, credStreamID)
 	var creds *Credentials
-	if err == nil {
-		creds = &Credentials{User: user, Pass: pass, TurnURLs: turnURLs, CacheStreamID: credStreamID}
-	} else {
+	for {
+		shortHash := shortLink(hash)
+		log.Printf("[ГРУППА #%d] Запрос кредов (хеш: %s...)", groupID, shortHash)
+		user, pass, turnURLs, err := getCredsFunc(ctx, hash, credStreamID)
+		if err == nil {
+			creds = &Credentials{User: user, Pass: pass, TurnURLs: turnURLs, CacheStreamID: credStreamID}
+			break
+		}
 		log.Printf("[ГРУППА #%d] Ошибка кредов: %v", groupID, err)
+		if pool != nil && isFatalCallCredsError(err) {
+			if nextHash, hasNext := pool.markFailedAndNext(hash, err.Error()); hasNext {
+				getStreamCache(credStreamID).invalidate(credStreamID)
+				hash = nextHash
+				continue
+			}
+		}
 		markDiagCredsFailed()
 		return
 	}
@@ -133,8 +174,58 @@ func WorkerGroup(
 	var configRequestInFlight int32
 	var wg sync.WaitGroup
 	var credsMu sync.RWMutex
+	currentHash := hash
 	var refreshMu sync.Mutex
 	var lastCredRefresh atomic.Int64
+
+	switchToNextHash := func(failedHash, reason string) bool {
+		if pool == nil {
+			return false
+		}
+		refreshMu.Lock()
+		defer refreshMu.Unlock()
+
+		credsMu.RLock()
+		cur := currentHash
+		credsMu.RUnlock()
+		if cur != failedHash {
+			return true
+		}
+
+		nextHash, hasNext := pool.markFailedAndNext(failedHash, reason)
+		if !hasNext {
+			return false
+		}
+		getStreamCache(credStreamID).invalidate(credStreamID)
+		if getVkAuthMode() == "account" {
+			invalidateInjectedTurnCreds(failedHash)
+		}
+
+		for nextHash != "" {
+			u, p, urls, err := getCredsFunc(ctx, nextHash, credStreamID)
+			if err == nil {
+				credsMu.Lock()
+				currentHash = nextHash
+				creds = &Credentials{User: u, Pass: p, TurnURLs: urls, CacheStreamID: credStreamID}
+				credsMu.Unlock()
+				lastCredRefresh.Store(time.Now().Unix())
+				log.Printf("[VK Pool] Группа #%d переключена на звонок %s..., TURN urls=%d", groupID, shortLink(nextHash), len(urls))
+				return true
+			}
+			if !isFatalCallCredsError(err) {
+				credsMu.Lock()
+				currentHash = nextHash
+				credsMu.Unlock()
+				return true
+			}
+			var hasMore bool
+			nextHash, hasMore = pool.markFailedAndNext(nextHash, err.Error())
+			if !hasMore {
+				return false
+			}
+		}
+		return false
+	}
 
 	refreshCreds := func(reason string) bool {
 		refreshMu.Lock()
@@ -147,13 +238,36 @@ func WorkerGroup(
 			return true
 		}
 
+		credsMu.RLock()
+		cur := currentHash
+		credsMu.RUnlock()
+
 		getStreamCache(credStreamID).invalidate(credStreamID)
 		if getVkAuthMode() == "account" {
-			invalidateInjectedTurnCreds(hash)
+			invalidateInjectedTurnCreds(cur)
 		}
-		u, p, urls, refreshErr := getCredsFunc(ctx, hash, credStreamID)
+		u, p, urls, refreshErr := getCredsFunc(ctx, cur, credStreamID)
 		if refreshErr != nil {
 			log.Printf("[TURN] Не удалось обновить креды после %s: %v", reason, refreshErr)
+			if pool != nil && isFatalCallCredsError(refreshErr) {
+				nextHash, hasNext := pool.markFailedAndNext(cur, refreshErr.Error())
+				for hasNext && nextHash != "" {
+					u2, p2, urls2, err2 := getCredsFunc(ctx, nextHash, credStreamID)
+					if err2 == nil {
+						credsMu.Lock()
+						currentHash = nextHash
+						creds = &Credentials{User: u2, Pass: p2, TurnURLs: urls2, CacheStreamID: credStreamID}
+						credsMu.Unlock()
+						lastCredRefresh.Store(time.Now().Unix())
+						log.Printf("[TURN] Переключились на %s..., креды обновлены, TURN urls=%d", shortLink(nextHash), len(urls2))
+						return true
+					}
+					if !isFatalCallCredsError(err2) {
+						return false
+					}
+					nextHash, hasNext = pool.markFailedAndNext(nextHash, err2.Error())
+				}
+			}
 			return false
 		}
 
@@ -224,6 +338,7 @@ func WorkerGroup(
 				}
 
 				credsMu.RLock()
+				activeHash := currentHash
 				credsSnapshot := *creds
 				credsSnapshot.TurnURLs = cloneStringSlice(creds.TurnURLs)
 				credsMu.RUnlock()
@@ -272,9 +387,17 @@ func WorkerGroup(
 						errStr += " (ошибка со стороны ВК)"
 					}
 
-					if strings.Contains(errStr, "хеш мёртв") ||
-						strings.Contains(errStr, "FATAL_AUTH") {
+					if strings.Contains(errStr, "FATAL_AUTH") {
 						log.Printf("[ВОРКЕР #%d] Фатальная ошибка: %s", wid, errStr)
+						return
+					}
+					if strings.Contains(errStr, "хеш мёртв") || isFatalCallCredsError(sessErr) {
+						if switchToNextHash(activeHash, errStr) {
+							attempt = 0
+							quotaStreak = 0
+							continue
+						}
+						log.Printf("[ВОРКЕР #%d] Фатальная ошибка звонка (резерва нет): %s", wid, errStr)
 						return
 					}
 

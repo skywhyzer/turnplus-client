@@ -61,6 +61,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.turnplus.app.settings.AppSettings
 import com.turnplus.app.tunnel.ConnectionManager
+import com.turnplus.app.vk.VkCallPoolStore
+import com.turnplus.app.vk.VkPoolState
 import com.turnplus.core.model.AppMode
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -78,8 +80,11 @@ private enum class SettingsTab(val label: String) {
 fun SettingsScreen(
     context: Context,
     onBack: (() -> Unit)? = null,
+    onOpenVkCalls: () -> Unit = {},
 ) {
     val appSettings = remember { AppSettings(context) }
+    val vkPoolStore = remember(context) { VkCallPoolStore(context) }
+    val vkPoolState by remember(vkPoolStore) { vkPoolStore.state }.collectAsState(initial = VkPoolState())
 
     val connectionMode by remember(appSettings) { appSettings.connectionMode() }.collectAsState(initial = "")
     val obfs by remember(appSettings) { appSettings.obfsMode() }.collectAsState(initial = "")
@@ -192,6 +197,33 @@ fun SettingsScreen(
                             options = listOf("0" to "Авто", "9" to "9", "18" to "18", "27" to "27", "36" to "36"),
                             selected = workersOverride.toString(),
                         ) { value -> appSettings.setWdttWorkersOverride(value.toIntOrNull() ?: 0) }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Мои VK-звонки (пул)",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                                val poolDesc = when {
+                                    vkPoolState.calls.isEmpty() -> "Пул не создан — подключите VK и создайте 5 звонков"
+                                    vkPoolState.usePoolInTurnplus -> "Активен · доступно ${vkPoolState.availableCount} из ${vkPoolState.totalCount}"
+                                    else -> "Создано: ${vkPoolState.totalCount} (выключен)"
+                                }
+                                Text(
+                                    text = poolDesc,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            OutlinedButton(onClick = onOpenVkCalls) {
+                                Text("Открыть")
+                            }
+                        }
 
                         SettingsTextField(
                             label = "Общие VK-хеши (запасные)",

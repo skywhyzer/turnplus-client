@@ -78,6 +78,9 @@ import com.turnplus.app.tunnel.ConnectionManager
 import com.turnplus.app.tunnel.TunnelService
 import com.turnplus.app.ui.diagnostics.DiagnosticReportDialog
 import com.turnplus.app.ui.theme.TurnplusColors
+import com.turnplus.app.vk.VkCallPoolLogic
+import com.turnplus.app.vk.VkCallPoolStore
+import com.turnplus.app.vk.VkPoolState
 import com.turnplus.core.engine.EngineState
 import com.turnplus.core.model.AppMode
 import com.turnplus.core.model.ProxyProtocol
@@ -99,11 +102,15 @@ fun HomeScreen(
     onOpenSettings: () -> Unit = {},
     onOpenSubscriptions: () -> Unit = {},
     onOpenDeploy: () -> Unit = {},
+    onOpenVkCalls: () -> Unit = {},
 ) {
     val scope = rememberCoroutineScope()
     val settings = remember(context) { AppSettings(context) }
     val registry = remember(context) { ServerRegistry(context) }
     val subscriptionRepo = remember(context) { SubscriptionRepository(context) }
+    val vkPoolStore = remember(context) { VkCallPoolStore(context) }
+    val vkPoolState by remember(vkPoolStore) { vkPoolStore.state }
+        .collectAsStateWithLifecycle(initialValue = VkPoolState())
 
     val ui by ConnectionManager.uiState.collectAsStateWithLifecycle()
     val engineState = ui.engineState
@@ -428,20 +435,73 @@ fun HomeScreen(
                             (it.clientServerId == activeWdtt.id || it.host.equals(activeWdtt.peer.substringBefore(':'), ignoreCase = true)) &&
                                 normalizeVkHashes(it.vkHashes).isNotBlank()
                         }
+                        val poolReadyHashes = if (vkPoolState.usePoolInTurnplus) {
+                            VkCallPoolLogic.selectHashesForSession(vkPoolState.calls)
+                        } else {
+                            emptyList()
+                        }
+                        if (mode == AppMode.WDTT && vkPoolState.usePoolInTurnplus && vkPoolState.calls.isNotEmpty()) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable { onOpenVkCalls() }
+                                    .padding(vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(7.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            if (vkPoolState.availableCount > 0) TurnplusColors.terminalGreen
+                                            else TurnplusColors.terminalRed,
+                                        ),
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = "Мои VK-звонки: доступно ${vkPoolState.availableCount} из ${vkPoolState.totalCount}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Text(
+                                    text = "Пул →",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = TurnplusColors.terminalBlue,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            }
+                        }
                         if (mode == AppMode.WDTT &&
                             activeWdtt != null &&
+                            poolReadyHashes.isEmpty() &&
                             normalizeVkHashes(activeWdtt.vkHashes).isBlank() &&
                             normalizeVkHashes(globalVkHashes).isBlank() &&
                             !activeHasManagedHash
                         ) {
-                            OutlinedButton(
-                                onClick = { editingWdtt = activeWdtt },
-                                shape = RoundedCornerShape(10.dp),
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                Icon(Icons.Outlined.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("Указать VK-хеш звонка", style = MaterialTheme.typography.labelMedium)
+                                OutlinedButton(
+                                    onClick = onOpenVkCalls,
+                                    modifier = Modifier.weight(1f),
+                                    shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                ) {
+                                    Text("Мои VK-звонки", style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                                }
+                                OutlinedButton(
+                                    onClick = { editingWdtt = activeWdtt },
+                                    modifier = Modifier.weight(1f),
+                                    shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                ) {
+                                    Icon(Icons.Outlined.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Указать вручную", style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                                }
                             }
                         }
 

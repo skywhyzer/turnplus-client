@@ -56,23 +56,6 @@ func drainCaptchaResult() {
 	}
 }
 
-func runHashChecks(ctx context.Context, hashes []string) {
-	log.Printf("[CHECK] Проверка VK-хешей: %d", len(hashes))
-	for i, hash := range hashes {
-		fmt.Printf("HASH_CHECK_START|%d|%s\n", i+1, hash)
-		checkCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
-		_, _, turnURLs, err := GetCreds(checkCtx, hash, 9000+i)
-		cancel()
-
-		status, message := classifyHashCheckError(err)
-		if err == nil {
-			status = "ok"
-			message = fmt.Sprintf("TURN urls=%d", len(turnURLs))
-		}
-		fmt.Printf("HASH_CHECK|%d|%s|%s|%s\n", i+1, hash, status, sanitizeHashCheckMessage(message))
-	}
-}
-
 func classifyHashCheckError(err error) (string, string) {
 	if err == nil {
 		return "ok", ""
@@ -82,13 +65,23 @@ func classifyHashCheckError(err error) (string, string) {
 	case strings.Contains(text, "captcha_required") || strings.Contains(text, "captcha_wait_required"):
 		return "captcha", "VK просит капчу"
 	case strings.Contains(text, "call not found") ||
+		strings.Contains(text, "invalid join link") ||
 		strings.Contains(text, "joinconversationbylink") ||
 		strings.Contains(text, "missing turn_server") ||
 		strings.Contains(text, "9000") ||
+		strings.Contains(text, "error_code=951") ||
+		strings.Contains(text, "error_code=954") ||
 		strings.Contains(text, "callunavailable"):
 		return "dead", "Звонок не найден или закрыт"
 	case strings.Contains(text, "flood") || strings.Contains(text, "rate limit") || strings.Contains(text, "error_code:29"):
 		return "limited", "VK временно ограничил запросы"
+	case strings.Contains(text, "turn клиент") ||
+		strings.Contains(text, "turn listen") ||
+		strings.Contains(text, "turn allocate") ||
+		strings.Contains(text, "turn таймаут") ||
+		strings.Contains(text, "подключение turn") ||
+		strings.Contains(text, "резолв turn"):
+		return "turn_error", "Конференция найдена, но TURN-соединение не установилось"
 	case strings.Contains(text, "timeout") || strings.Contains(text, "deadline") || strings.Contains(text, "lookup") || strings.Contains(text, "network"):
 		return "network", "Сетевая ошибка"
 	default:
@@ -183,6 +176,7 @@ func main() {
 	dnsFallback := flag.String("dns-fallback", "", "DNS текущей сети (оператора/роутера) через запятую — запасной для -go-dns, основной для -go-dns operator")
 	obfsMode := flag.String("obfs", "audio", "режим обфускации (audio/video)")
 	checkHashes := flag.Bool("check-hashes", false, "проверить VK-хеши и выйти")
+	checkTurn := flag.Bool("check-turn", true, "при -check-hashes также проверять установление TURN-соединения")
 	connMode := flag.String("mode", "vpn", "режим клиента (vpn|socks|rawtun)")
 	socksAddr := flag.String("socks", "127.0.0.1:1080", "локальный SOCKS5 (только -mode socks)")
 	socksAuth := flag.Bool("socks-auth", false, "требовать логин и пароль SOCKS5")
@@ -220,17 +214,28 @@ func main() {
 		log.Fatalf("[КЛИЕНТ] Ошибка чтения vk-creds-file: %v", err)
 	}
 
+	activeTurnTransport := normalizeTurnTransport(*turnTransport)
+	if strings.TrimSpace(*turnTransport) == "" && *turnTCP {
+		activeTurnTransport = turnTransportTCP
+	}
+
 	hashes := ParseHashes(*vkHash)
 	if *checkHashes {
-		if len(hashes) == 0 {
-			log.Fatal("[CHECK] Нужен -vk со списком хешей")
+		rawInputs := splitRawVkInputs(*vkHash)
+		if len(rawInputs) == 0 {
+			log.Fatal("[CHECK] Нужен -vk со списком ссылок/хешей")
 		}
 		log.Printf("[КЛИЕНТ] VK auth mode: %s (hash-check)", activeVkAuthMode)
 		if activeVkAuthMode == "anonymous" {
 			log.Printf("[КЛИЕНТ] VK anon path: %s", activeVkAnonPath)
 		}
 		log.Printf("[КЛИЕНТ] Captcha mode: %s", activeCaptchaMode)
-		runHashChecks(ctx, hashes)
+		checkTP := &TurnParams{
+			Hosts:     parseTurnHosts(*host),
+			Port:      *port,
+			Transport: activeTurnTransport,
+		}
+		runHashChecksWithOptions(ctx, rawInputs, checkTP, *checkTurn)
 		return
 	}
 
@@ -281,11 +286,6 @@ func main() {
 			*numW = workersPerGroup
 		}
 		*numW = (*numW / workersPerGroup) * workersPerGroup
-	}
-
-	activeTurnTransport := normalizeTurnTransport(*turnTransport)
-	if strings.TrimSpace(*turnTransport) == "" && *turnTCP {
-		activeTurnTransport = turnTransportTCP
 	}
 
 	tp := &TurnParams{
@@ -525,6 +525,8 @@ func main() {
 		}
 	}()
 
+	pool := newHashPool(hashes)
+
 	var wg sync.WaitGroup
 	workerIDCounter := 1
 
@@ -570,8 +572,8 @@ func main() {
 		wg.Add(1)
 		go func(groupID int, isFirstGroup bool, configChan chan<- string, workerIds []int, startHashIndex int, waitR <-chan struct{}, sigR chan<- struct{}) {
 			defer wg.Done()
-			WorkerGroup(ctx, groupID, startHashIndex, tp, peer, disp, localPort,
-				isFirstGroup, configChan, workerIds, &pauseFlag, *deviceID, *connPassword, stats, waitR, sigR)
+			workerGroupWithPool(ctx, groupID, startHashIndex, tp, peer, disp, localPort,
+				isFirstGroup, configChan, workerIds, &pauseFlag, *deviceID, *connPassword, stats, waitR, sigR, pool)
 		}(gID, isFirst, cc, ids, g, myWaitReady, mySignalReady)
 	}
 

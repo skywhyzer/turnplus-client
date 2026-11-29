@@ -108,6 +108,13 @@ data class WdttDiagSessionState(
     val verdict: WdttDiagVerdict? = null,
 )
 
+/** События переключения и отказа VK-звонков из пула во время работы туннеля. */
+sealed interface WdttHashEvent {
+    data class Failed(val hash: String, val reason: String) : WdttHashEvent
+    data class Switched(val fromHash: String, val toHash: String) : WdttHashEvent
+    data class PoolExhausted(val reason: String) : WdttHashEvent
+}
+
 class WdttEngine private constructor(private val appContext: Context) : VpnEngine, RawTunHost {
 
     companion object {
@@ -160,6 +167,9 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
 
     private val _diagnosticsState = MutableStateFlow<WdttDiagSessionState?>(null)
     val diagnosticsState: StateFlow<WdttDiagSessionState?> = _diagnosticsState
+
+    private val _hashEvents = MutableSharedFlow<WdttHashEvent>(extraBufferCapacity = 32)
+    val hashEvents: SharedFlow<WdttHashEvent> = _hashEvents
 
     // ==================== Публичные точки подключения (app-слой) ====================
 
@@ -646,6 +656,46 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
                         return@forEachLine
                     }
 
+                    // 0d. События пула VK-звонков (отказ, переключение на запасной, исчерпание).
+                    if (lineTrim.startsWith("HASH_FAILED|")) {
+                        val parts = lineTrim.split("|", limit = 3)
+                        val failedHash = parts.getOrNull(1).orEmpty().trim()
+                        val reason = parts.getOrNull(2).orEmpty().trim()
+                        if (failedHash.isNotEmpty()) {
+                            _hashEvents.tryEmit(WdttHashEvent.Failed(failedHash, reason))
+                            emitLog(
+                                "vk_pool_fail_${failedHash.take(8)}",
+                                "[VK Pool] Звонок ${failedHash.take(8)}… не отвечает ($reason), исключаем из пула",
+                                20,
+                                isError = true,
+                                level = EngineLogLevel.WARN,
+                            )
+                        }
+                        return@forEachLine
+                    }
+                    if (lineTrim.startsWith("HASH_SWITCHED|")) {
+                        val parts = lineTrim.split("|", limit = 3)
+                        val fromHash = parts.getOrNull(1).orEmpty().trim()
+                        val toHash = parts.getOrNull(2).orEmpty().trim()
+                        if (toHash.isNotEmpty()) {
+                            currentHashErrorCount = 0
+                            _hashEvents.tryEmit(WdttHashEvent.Switched(fromHash, toHash))
+                            emitLog(
+                                "vk_pool_switch_${toHash.take(8)}",
+                                "[VK Pool] Переключились на рабочий звонок ${toHash.take(8)}…",
+                                10,
+                                level = EngineLogLevel.SUCCESS,
+                            )
+                        }
+                        return@forEachLine
+                    }
+                    if (lineTrim.startsWith("HASH_POOL_EXHAUSTED|")) {
+                        val reason = lineTrim.substringAfter("HASH_POOL_EXHAUSTED|").trim()
+                        _hashEvents.tryEmit(WdttHashEvent.PoolExhausted(reason))
+                        handleCriticalError("Все VK-звонки в пуле недоступны. Проверьте пул или создайте новые.")
+                        return@forEachLine
+                    }
+
                     // 1. ПРЕДОХРАНИТЕЛЬ (Circuit Breaker) — дословно.
                     if (isError) {
                         when {
@@ -672,11 +722,16 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
                                 }
                             }
                             lineTrim.contains("9000") || lineTrim.contains("Call not found", true) -> {
-                                currentHashErrorCount++
-                                // Нужно больше попыток, так как 1 воркер может спамить
-                                if (currentHashErrorCount >= 10) {
-                                    handleHashError()
-                                    return@forEachLine
+                                val singleHashMode = WdttParamsCodec.parseVkHashes(
+                                    currentParams?.vkHashes.orEmpty(),
+                                ).size <= 1
+                                if (singleHashMode) {
+                                    currentHashErrorCount++
+                                    // Нужно больше попыток, так как 1 воркер может спамить
+                                    if (currentHashErrorCount >= 10) {
+                                        handleHashError()
+                                        return@forEachLine
+                                    }
                                 }
                             }
                         }

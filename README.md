@@ -1,18 +1,18 @@
 # TURNPLUS Client
 
-Android-клиент в экосистеме **TurnApp** (**два независимых направления**: [`turnplus-client`](https://github.com/skywhyzer/turnplus-client) и [`turnplus-server`](https://github.com/skywhyzer/turnplus-server)) с двумя VPN-движками, встроенным деплоем собственного сервера и тёмным интерфейсом на Compose Material 3 (Android 10+ / API 29–35).
+Android-клиент в экосистеме **TurnApp** (**два независимых направления**: [`turnplus-client`](https://github.com/skywhyzer/turnplus-client) и [`turnplus-server`](https://github.com/skywhyzer/turnplus-server)) с двумя VPN-движками, встроенным деплоем собственного сервера, персональным пулом «Мои VK-звонки» и тёмным интерфейсом на Compose Material 3 (Android 10+ / API 29–35).
 
 > **Связанное направление**: Независимый Go-движок сервера [`turnplus-server`](https://github.com/skywhyzer/turnplus-server) (DTLS + WG, Direct no-DTLS, Raw-IP TUN, HTTPS Admin API).
 
 ## Скриншоты
 
-| Главная (WDTT) | Главная (Universal) | Логи событий |
+| Главная (WDTT) | Мои VK-звонки | Пул звонков и статусы |
 | :---: | :---: | :---: |
-| <img src="docs/screenshots/home_wdtt.png" width="230" alt="Главная — WDTT" /> | <img src="docs/screenshots/home_universal.png" width="230" alt="Главная — Universal" /> | <img src="docs/screenshots/logs.png" width="230" alt="Лог событий" /> |
+| <img src="docs/screenshots/home_wdtt.png" width="230" alt="Главная — WDTT" /> | <img src="docs/screenshots/vk_calls.png" width="230" alt="Мои VK-звонки" /> | <img src="docs/screenshots/vk_calls_pool.png" width="230" alt="Пул VK-звонков" /> |
 
-| Диагностика серверов | Настройки |
-| :---: | :---: |
-| <img src="docs/screenshots/diagnostics.png" width="230" alt="Диагностика" /> | <img src="docs/screenshots/settings.png" width="230" alt="Настройки" /> |
+| Главная (Universal) | Настройки | Диагностика серверов | Логи событий |
+| :---: | :---: | :---: | :---: |
+| <img src="docs/screenshots/home_universal.png" width="200" alt="Главная — Universal" /> | <img src="docs/screenshots/settings.png" width="200" alt="Настройки" /> | <img src="docs/screenshots/diagnostics.png" width="200" alt="Диагностика" /> | <img src="docs/screenshots/logs.png" width="200" alt="Лог событий" /> |
 
 ## Режимы работы
 
@@ -28,6 +28,19 @@ Android-клиент в экосистеме **TurnApp** (**два незави�
 - Совместимость со ссылками `qwdtt://config?...`, legacy `wdtt://...`, JSON-профилями и подписками qWDTT-формата (`?format=json`).
 - Быстрая правка VK-хеша прямо с карточки сервера на Главной и автосинхронизация с развёрнутыми серверами.
 
+### Мои VK-звонки (персональный пул и failover)
+
+Встроенный менеджер собственных VK-звонков (`MyVkCallsScreen`, `VkCallPoolStore`, `VkAuthActivity`):
+
+- **Авторизация через официальный VK**: вход выполняется в WebView на доменах VK (`m.vk.ru` / `oauth.vk.ru`) — приложение не запрашивает пароль от VK в собственную форму, а OAuth-токен шифруется через `AndroidKeyStore` (`SecureStringStore`).
+- **Создание пула**: выбор количества звонков (`3`, `5`, `10`, по умолчанию `5`), создание реальных конференций через `calls.start` и поддержка ручного добавления ссылок.
+- **Двухуровневая проверка живучести** (отдельно от полного теста туннеля до VPS):
+  - проверка корректности ссылки приглашения;
+  - проверка входа в конференцию и получения TURN-данных VK;
+  - проверка реального установления TURN-соединения (`Allocate`) с замером `api_ms`, `turn_ms` и общего времени подключения;
+  - сохранение статуса (`Работает` / `Проверяется` / `Не отвечает`) и времени последней проверки.
+- **Умный выбор и failover**: при подключении выбирается самый быстрый рабочий звонок и закрепляется за активной сессией; при отказе `wdtt-go` автоматически переключается на следующий живой звонок (`HASH_FAILED` / `HASH_SWITCHED`), а отказавший исключается из пула до повторной проверки.
+
 ### Режим B. Universal VPN
 
 Универсальный клиент на базе **sing-box** (`libbox.aar`, `sing-tun`) и **XTLS/Xray-core** (`libxray.so`, локальный SOCKS5-мост в TUN для XHTTP):
@@ -41,14 +54,15 @@ Android-клиент в экосистеме **TurnApp** (**два незави�
 В приложение встроен раздел **«Свой сервер»** (`DeployScreen`, иконка облака в шапке):
 
 - **Установка по SSH/SFTP** (`jsch` + `assets/turnplus-server-linux-{amd64,arm64}` + `turnplus-deploy.sh`): поднимает `turnplus-server` как `systemd`-сервис, настраивает NAT/BBR/файрвол и автоматически добавляет сервер в клиент.
+- **Мастер пула при деплое**: если перед установкой VPS у пользователя ещё нет VK-хешей, экран деплоя предлагает сразу сгенерировать пул из 5 VK-звонков (или продолжить без них, чтобы каждый клиент использовал свои звонки).
 - **HTTPS Admin API** (`ServerAdminClient` с TLS certificate pinning): телеметрия VPS (аптайм, активные подключения, память, порты), выдача/продление/отзыв клиентских доступов, генерация ссылок `qwdtt://config`.
 
 ## Возможности клиента
 
-- **Главная**: выбор сервера в один тап, кнопка подключения внизу, быстрая правка VK-хеша и переключатель `WDTT` / `Universal`.
-- **Настройки**: компактный основной список + сворачиваемые «Расширенные настройки» и «Детали подключения».
+- **Главная**: выбор сервера в один тап, кнопка подключения внизу, статус пула «Мои VK-звонки», быстрая правка VK-хеша и переключатель `WDTT` / `Universal`.
+- **Настройки**: компактный основной список, переход в «Мои VK-звонки» и сворачиваемые тонкие настройки протокола WDTT.
 - **Подписки**: несколько подписок, ручное и фоновое автообновление, сохранение рабочей конфигурации при ошибке.
-- **Диагностика**: DTLS-ping через VK TURN для WDTT и реальный HTTP-зонд через `sing-box` / `libxray.so` для Universal.
+- **Диагностика**: пошаговая диагностика WDTT (`-diag`), DTLS-ping через VK TURN и реальный HTTP-зонд через `sing-box` / `libxray.so` для Universal.
 - **Split tunneling**: списки приложений + bypass-маршруты (домены/IP/CIDR).
 - **Логи**: поиск, фильтры, копирование, экспорт в TXT, маскировка секретов.
 
@@ -69,8 +83,8 @@ powershell -ExecutionPolicy Bypass -File .\scripts\bundle-server-assets.ps1
 
 ## Ограничения
 
-- Для режима WDTT требуются действующий хеш VK-звонка и доступный `turnplus-server` / WDTT-сервер.
-- Режим аккаунта VK (авторизация WebView) и ручное WebView-решение капчи не перенесены: используется анонимный режим с автоматическим решением Smart Captcha в Go (RJS).
+- Для режима WDTT требуются действующий звонок VK (свой пул из «Моих VK-звонков» или ссылка вручную) и доступный `turnplus-server` / WDTT-сервер.
+- Потоки в туннеле используют анонимное подключение к звонку (с авторешением Smart Captcha в Go); VK-аккаунт в приложении используется для создания и обслуживания собственного пула звонков.
 - IPv6-обход в split tunneling не поддерживается (как в qWDTT); смена bypass-списков в Raw-режиме применяется при следующем подключении.
 
 ## Происхождение и лицензия
