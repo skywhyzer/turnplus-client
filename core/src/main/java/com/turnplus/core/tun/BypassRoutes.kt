@@ -43,11 +43,12 @@ object BypassRoutes {
     private const val TAG = "BypassRoutes"
     /**
      * Макс. число правил (доменов/IP/CIDR) в списке обхода.
-     * ~100 доменов → обычно 150–300 /32; компактный AllowedIPs остаётся в лимите Binder.
+     * Вмещает полный БС-пресет (~90 корневых доменов) + пользовательские правила;
+     * компактный AllowedIPs остаётся в лимите Binder ([MAX_ALLOWED_PREFIXES]).
      */
-    const val MAX_RULES = 100
+    const val MAX_RULES = 150
     /** Макс. число IP/сетей-дыр после DNS (несколько A на домен). */
-    private const val MAX_EXCLUDE_PREFIXES = 400
+    private const val MAX_EXCLUDE_PREFIXES = 600
     /** Лимит префиксов AllowedIPs после вычитания. Больше → Binder/TransactionTooLarge. */
     private const val MAX_ALLOWED_PREFIXES = 2000
     private const val MAX_PARALLEL_DNS_RULES = 12

@@ -10,6 +10,7 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.turnplus.core.engine.WdttConnectionMode
@@ -135,6 +136,9 @@ class AppSettings(context: Context) {
         private val APP_FILTER_MODE = stringPreferencesKey("app_filter_mode") // blacklist|whitelist
         private val APP_PACKAGES = stringPreferencesKey("app_packages") // CSV
         private val BYPASS_RULES = stringPreferencesKey("bypass_rules") // по правилу на строку
+        private val BYPASS_WHITELIST_MODE = stringPreferencesKey("bypass_whitelist_mode") // off|basic|full
+        private val BYPASS_WHITELIST_CUSTOM = stringPreferencesKey("bypass_whitelist_custom") // кэш с GitHub
+        private val BYPASS_WHITELIST_UPDATED_AT = longPreferencesKey("bypass_whitelist_updated_at")
         private val BYPASS_AUTO_REFRESH = booleanPreferencesKey("bypass_auto_refresh")
 
         // ═══ Логи ═══
@@ -286,6 +290,33 @@ class AppSettings(context: Context) {
         dataStore.edit { prefs -> prefs[BYPASS_RULES] = value }
     }
 
+    /** Исключать домены Белого Списка РФ (БС): off | basic | full. */
+    fun bypassWhitelistMode(): Flow<WhitelistBypassMode> =
+        data.map { WhitelistBypassMode.fromKey(it[BYPASS_WHITELIST_MODE]) }
+
+    suspend fun setBypassWhitelistMode(mode: WhitelistBypassMode) {
+        dataStore.edit { prefs -> prefs[BYPASS_WHITELIST_MODE] = mode.key }
+    }
+
+    /** Обновлённый с GitHub список БС-доменов (если пусто — используется встроенный FULL_DOMAINS). */
+    fun bypassWhitelistCustom(): Flow<String> = data.map { it[BYPASS_WHITELIST_CUSTOM] ?: "" }
+
+    fun bypassWhitelistUpdatedAt(): Flow<Long> = data.map { it[BYPASS_WHITELIST_UPDATED_AT] ?: 0L }
+
+    suspend fun setBypassWhitelistCustom(domains: List<String>) {
+        dataStore.edit { prefs ->
+            prefs[BYPASS_WHITELIST_CUSTOM] = domains.joinToString("\n")
+            prefs[BYPASS_WHITELIST_UPDATED_AT] = System.currentTimeMillis()
+        }
+    }
+
+    suspend fun clearBypassWhitelistCustom() {
+        dataStore.edit { prefs ->
+            prefs.remove(BYPASS_WHITELIST_CUSTOM)
+            prefs.remove(BYPASS_WHITELIST_UPDATED_AT)
+        }
+    }
+
     /** Автообновление резолва доменных bypass-правил. По умолчанию true. */
     fun bypassAutoRefresh(): Flow<Boolean> = data.map { it[BYPASS_AUTO_REFRESH] ?: true }
 
@@ -373,12 +404,15 @@ class AppSettings(context: Context) {
      */
     suspend fun tunParams(): TunParams {
         val prefs = data.first()
+        val manualRules = prefs[BYPASS_RULES] ?: ""
+        val wlMode = WhitelistBypassMode.fromKey(prefs[BYPASS_WHITELIST_MODE])
+        val wlCustom = prefs[BYPASS_WHITELIST_CUSTOM] ?: ""
         return TunParams(
             dnsServers = emptyList(),
             mtu = 0,
             appFilterMode = parseAppFilterMode(prefs[APP_FILTER_MODE]),
             appPackages = parseCsvPackages(prefs[APP_PACKAGES]),
-            bypassRules = prefs[BYPASS_RULES] ?: "",
+            bypassRules = WhitelistDomainsPreset.mergeBypassRules(manualRules, wlMode, wlCustom),
             bypassAutoRefresh = prefs[BYPASS_AUTO_REFRESH] ?: true,
         )
     }

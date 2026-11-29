@@ -12,12 +12,14 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -26,6 +28,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -39,9 +43,12 @@ import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Slider
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -60,6 +67,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.turnplus.app.settings.AppSettings
+import com.turnplus.app.settings.WhitelistBypassMode
+import com.turnplus.app.settings.WhitelistDomainsPreset
 import com.turnplus.app.tunnel.ConnectionManager
 import com.turnplus.app.vk.VkCallPoolStore
 import com.turnplus.app.vk.VkPoolState
@@ -99,6 +108,9 @@ fun SettingsScreen(
     val appFilterMode by remember(appSettings) { appSettings.appFilterMode() }.collectAsState(initial = "")
     val appPackages by remember(appSettings) { appSettings.appPackages() }.collectAsState(initial = "")
     val bypassRules by remember(appSettings) { appSettings.bypassRules() }.collectAsState(initial = "")
+    val bypassWhitelistMode by remember(appSettings) { appSettings.bypassWhitelistMode() }.collectAsState(initial = WhitelistBypassMode.OFF)
+    val bypassWhitelistCustom by remember(appSettings) { appSettings.bypassWhitelistCustom() }.collectAsState(initial = "")
+    val bypassWhitelistUpdatedAt by remember(appSettings) { appSettings.bypassWhitelistUpdatedAt() }.collectAsState(initial = 0L)
     val bypassAutoRefresh by remember(appSettings) { appSettings.bypassAutoRefresh() }.collectAsState(initial = false)
     val autoRefreshHours by remember(appSettings) { appSettings.subscriptionsAutoRefreshHours() }.collectAsState(initial = -1)
     val autoConnect by remember(appSettings) { appSettings.autoConnect() }.collectAsState(initial = false)
@@ -113,9 +125,18 @@ fun SettingsScreen(
     val bypassCount = remember(bypassRules) {
         bypassRules.lines().count { it.isNotBlank() }
     }
+    val activeWhitelistDomains = remember(bypassWhitelistMode, bypassWhitelistCustom) {
+        WhitelistDomainsPreset.domainsForMode(bypassWhitelistMode, bypassWhitelistCustom)
+    }
+    val fullWhitelistDomains = remember(bypassWhitelistCustom) {
+        WhitelistDomainsPreset.domainsForMode(WhitelistBypassMode.FULL, bypassWhitelistCustom)
+    }
     val libboxVersion = remember(context) {
         ConnectionManager.universalEngine(context).coreVersion()
     }
+
+    val scope = rememberCoroutineScope()
+    val snackbarHostState = remember { SnackbarHostState() }
 
     var selectedTab by rememberSaveable {
         mutableStateOf(
@@ -127,11 +148,14 @@ fun SettingsScreen(
         )
     }
     var showAppsPicker by remember { mutableStateOf(false) }
+    var showWhitelistDialog by remember { mutableStateOf(false) }
+    var updatingWhitelist by remember { mutableStateOf(false) }
     var wdttExpanded by remember { mutableStateOf(false) }
     var bypassExpanded by remember { mutableStateOf(false) }
     var extraExpanded by remember { mutableStateOf(false) }
 
     Scaffold(
+        snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             if (onBack != null) {
                 TopAppBar(
@@ -341,9 +365,91 @@ fun SettingsScreen(
                             Text("Выбрать приложения · $selectedAppCount")
                         }
 
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                        val whitelistHint = when (bypassWhitelistMode) {
+                            WhitelistBypassMode.OFF -> "Весь трафик идёт в VPN, если не заданы свои bypass-правила"
+                            WhitelistBypassMode.BASIC -> "Исключено ${WhitelistDomainsPreset.BASIC_DOMAINS.size} БС-доменов (Госуслуги, VK, Яндекс, банки, маркетплейсы)"
+                            WhitelistBypassMode.FULL -> "Исключено ${fullWhitelistDomains.size} БС-доменов (+ операторы, доставка, ритейл, медиа)"
+                        }
+                        ChoiceRow(
+                            label = "Исключить БС-домены (Белый список РФ)",
+                            subtitle = whitelistHint,
+                            options = listOf(
+                                WhitelistBypassMode.OFF.key to "Выкл",
+                                WhitelistBypassMode.BASIC.key to "Базовый (${WhitelistDomainsPreset.BASIC_DOMAINS.size})",
+                                WhitelistBypassMode.FULL.key to "Полный (${fullWhitelistDomains.size})",
+                            ),
+                            selected = bypassWhitelistMode.key,
+                        ) { value ->
+                            appSettings.setBypassWhitelistMode(WhitelistBypassMode.fromKey(value))
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            OutlinedButton(
+                                onClick = { showWhitelistDialog = true },
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                            ) {
+                                Text(
+                                    text = if (bypassWhitelistMode == WhitelistBypassMode.OFF) {
+                                        "Список доменов"
+                                    } else {
+                                        "Домены (${activeWhitelistDomains.size})"
+                                    },
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    if (updatingWhitelist) return@OutlinedButton
+                                    updatingWhitelist = true
+                                    scope.launch {
+                                        try {
+                                            WhitelistDomainsPreset.fetchLatestFromGitHub()
+                                                .onSuccess { fetched ->
+                                                    appSettings.setBypassWhitelistCustom(fetched)
+                                                    if (bypassWhitelistMode == WhitelistBypassMode.OFF) {
+                                                        appSettings.setBypassWhitelistMode(WhitelistBypassMode.FULL)
+                                                    }
+                                                    snackbarHostState.showSnackbar("БС-список обновлён: ${fetched.size} доменов")
+                                                }
+                                                .onFailure { err ->
+                                                    snackbarHostState.showSnackbar(err.message ?: "Не удалось обновить список")
+                                                }
+                                        } finally {
+                                            updatingWhitelist = false
+                                        }
+                                    }
+                                },
+                                enabled = !updatingWhitelist,
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                            ) {
+                                if (updatingWhitelist) {
+                                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                } else {
+                                    Text("Из GitHub", maxLines = 1, softWrap = false, style = MaterialTheme.typography.labelLarge)
+                                }
+                            }
+                        }
+
+                        val bypassSummary = buildList {
+                            if (bypassWhitelistMode != WhitelistBypassMode.OFF) {
+                                add("БС: ${bypassWhitelistMode.label} (${activeWhitelistDomains.size})")
+                            }
+                            if (bypassCount > 0) add("своих: $bypassCount")
+                        }.joinToString(" · ").ifBlank { "нет своих правил" }
+
                         ExpandableSubsection(
                             title = "Исключения по доменам / IP (Bypass)",
-                            summary = if (bypassCount == 0) "нет правил" else "правил: $bypassCount",
+                            summary = bypassSummary,
                             expanded = bypassExpanded,
                             onToggle = { bypassExpanded = !bypassExpanded },
                         ) {
@@ -424,6 +530,69 @@ fun SettingsScreen(
             context = context,
             appSettings = appSettings,
             onDismiss = { showAppsPicker = false },
+        )
+    }
+
+    if (showWhitelistDialog) {
+        val previewMode = if (bypassWhitelistMode == WhitelistBypassMode.OFF) {
+            WhitelistBypassMode.BASIC
+        } else {
+            bypassWhitelistMode
+        }
+        val previewDomains = WhitelistDomainsPreset.domainsForMode(previewMode, bypassWhitelistCustom)
+        AlertDialog(
+            onDismissRequest = { showWhitelistDialog = false },
+            title = { Text("БС-домены · ${previewMode.label} (${previewDomains.size})") },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(340.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = if (bypassWhitelistUpdatedAt > 0L && previewMode == WhitelistBypassMode.FULL && bypassWhitelistCustom.isNotBlank()) {
+                            "Синхронизирован с GitHub (hxehex / kort0881)"
+                        } else {
+                            "Встроенный актуальный список БС-ресурсов РФ (работают мимо VPN)"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Text(
+                        text = previewDomains.joinToString("\n"),
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+            },
+            confirmButton = {
+                if (bypassWhitelistMode == WhitelistBypassMode.OFF) {
+                    TextButton(
+                        onClick = {
+                            showWhitelistDialog = false
+                            scope.launch { appSettings.setBypassWhitelistMode(WhitelistBypassMode.BASIC) }
+                        },
+                    ) { Text("Включить (Базовый)") }
+                } else {
+                    TextButton(onClick = { showWhitelistDialog = false }) { Text("Закрыть") }
+                }
+            },
+            dismissButton = {
+                if (bypassWhitelistCustom.isNotBlank()) {
+                    TextButton(
+                        onClick = {
+                            scope.launch {
+                                appSettings.clearBypassWhitelistCustom()
+                                snackbarHostState.showSnackbar("Сброшено к встроенному списку")
+                            }
+                        },
+                    ) { Text("Сбросить кэш") }
+                } else if (bypassWhitelistMode == WhitelistBypassMode.OFF) {
+                    TextButton(onClick = { showWhitelistDialog = false }) { Text("Закрыть") }
+                }
+            },
         )
     }
 }

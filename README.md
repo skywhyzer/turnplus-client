@@ -10,9 +10,9 @@ Android-клиент в экосистеме **TurnApp** (**два незави�
 | :---: | :---: | :---: |
 | <img src="docs/screenshots/home_wdtt.png" width="230" alt="Главная — WDTT" /> | <img src="docs/screenshots/vk_calls.png" width="230" alt="Мои VK-звонки" /> | <img src="docs/screenshots/vk_calls_pool.png" width="230" alt="Пул VK-звонков" /> |
 
-| Главная (Universal) | Настройки | Диагностика серверов | Логи событий |
-| :---: | :---: | :---: | :---: |
-| <img src="docs/screenshots/home_universal.png" width="200" alt="Главная — Universal" /> | <img src="docs/screenshots/settings.png" width="200" alt="Настройки" /> | <img src="docs/screenshots/diagnostics.png" width="200" alt="Диагностика" /> | <img src="docs/screenshots/logs.png" width="200" alt="Лог событий" /> |
+| Главная (Universal) | Настройки | Split Tunneling (БС-домены) | Диагностика серверов | Логи событий |
+| :---: | :---: | :---: | :---: | :---: |
+| <img src="docs/screenshots/home_universal.png" width="175" alt="Главная — Universal" /> | <img src="docs/screenshots/settings.png" width="175" alt="Настройки" /> | <img src="docs/screenshots/split_whitelist.png" width="175" alt="Split Tunneling — БС-домены" /> | <img src="docs/screenshots/diagnostics.png" width="175" alt="Диагностика" /> | <img src="docs/screenshots/logs.png" width="175" alt="Лог событий" /> |
 
 ## Режимы работы
 
@@ -63,7 +63,7 @@ Android-клиент в экосистеме **TurnApp** (**два незави�
 - **Настройки**: компактный основной список, переход в «Мои VK-звонки» и сворачиваемые тонкие настройки протокола WDTT.
 - **Подписки**: несколько подписок, ручное и фоновое автообновление, сохранение рабочей конфигурации при ошибке.
 - **Диагностика**: пошаговая диагностика WDTT (`-diag`), DTLS-ping через VK TURN и реальный HTTP-зонд через `sing-box` / `libxray.so` для Universal.
-- **Split tunneling**: списки приложений + bypass-маршруты (домены/IP/CIDR).
+- **Split tunneling**: списки приложений + bypass-маршруты (домены/IP/CIDR) + готовый пресет **«Исключить БС-домены (Белый список РФ)»** (`Выкл` / `Базовый` / `Полный`) с просмотром списка и обновлением с GitHub (`hxehex/russia-mobile-internet-whitelist`, `kort0881/russia-whitelist`), работающий в обоих движках (WDTT и `sing-box`).
 - **Логи**: поиск, фильтры, копирование, экспорт в TXT, маскировка секретов.
 
 ## Сборка из исходников
