@@ -13,6 +13,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.CloudUpload
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Refresh
@@ -47,6 +48,7 @@ fun SubscriptionsScreen(
     context: Context,
     onOpenDiagnostics: () -> Unit = {},
     onOpenSettings: () -> Unit = {},
+    onOpenDeploy: () -> Unit = {},
 ) {
     val scope = rememberCoroutineScope()
     val repo = remember { SubscriptionRepository(context) }
@@ -179,6 +181,14 @@ fun SubscriptionsScreen(
                     modifier = Modifier.weight(1f),
                 )
             }
+
+            ToolButtonCard(
+                title = "Свой сервер (Деплой)",
+                subtitle = "Установка turnplus-server на VPS по SSH и выдача доступов",
+                icon = Icons.Outlined.CloudUpload,
+                onClick = onOpenDeploy,
+                modifier = Modifier.fillMaxWidth(),
+            )
 
             // Если подписок ещё нет — форма сразу на экране для быстрого старта.
             if (subscriptions.isEmpty()) {

@@ -74,34 +74,23 @@ CLI-флаги Go-клиента: `-peer`, `-vk <hashes>`, `-n <workers>`, `-lis
 `-vk-creds-file`, `-captcha-mode auto|wv|rjs`, `-diag`, `-diag-ports`,
 `-diag-key`, `-diag-trigger <file>`, `-ping-only`, `-check-hashes`.
 
-### 1.3. Серверный контракт (не переносится, но фиксируется)
+### 1.3. Серверный контракт (независимый движок `turnplus-server`)
 
-- DTLS-листенер `0.0.0.0:56000` (WG-режим, HTTP API на том же порту TCP),
-  direct `:56002`, raw `:56003` (все опциональны кроме DTLS).
-- Команды: `GETCONF:`/`GETCONF_RAW:`/`AUTH:`/`DISCONNECT_RAW:<deviceID>`;
+Серверная часть развивается в отдельном репозитории [`turnplus-server`](https://github.com/skywhyzer/turnplus-server) (`../turnplus-server`), а клиент интегрируется с ней по сетевому контракту и через встроенный SSH-деплой / HTTPS Admin API:
+
+- DTLS-листенер `0.0.0.0:56000/udp` (WG-режим, HTTP `/api/health` на том же порту TCP), Direct no-DTLS `0.0.0.0:56002/udp`, Raw-IP `0.0.0.0:56003/udp`, HTTPS Admin API `0.0.0.0:56002/tcp`.
+- Команды: `GETCONF:` / `GETCONF_RAW:` / `AUTH:` / `DISCONNECT_RAW:<deviceID>`;
   ответы: WG-конфиг (текст), `RAWCONF:ip|dns|mtu`, `NOCONF`, `DENIED:*`.
-- WRAP-ключ сервера — тот же HKDF от пароля подключения; RTP-obfs идентичен.
-- Ссылки для клиентов: `qwdtt://config?name=&peer=&hashes=&workers=9&port=9000&pass=&dk=&raw=&direct=`
-  и JSON-файлы `.conf` (`name, peer, vkHashes, workersPerHash, listenPort,
-  password, diagKey?, rawPort?, directPort?`). Легаси-формат
-  `wdtt://ip:dtls:wg:local:pass:hash` тоже жив.
+- Клиент (`WdttServer.toParams` + `WdttParamsCodec.effectivePeer`) автоматически направляет `-peer` на `rawPort` (`56003`) в режиме `RAW_TUNNEL`, на `directPort` (`56002`) при `noDtls`, и на `dtls` (`56000`) в остальных режимах (при `-ping-only` используется DTLS-порт).
+- WRAP-ключ сервера — тот же HKDF-SHA256 от пароля подключения (`WDTT-WRAP-v1`); RTP-obfs идентичен.
+- Ссылки для клиентов: `qwdtt://config?name=&peer=&hashes=&workers=9&port=9000&pass=&dk=&raw=&direct=` и JSON-профили `.conf` (`name, peer, vkHashes, workersPerHash, listenPort, password, diagKey?, rawPort?, directPort?`). Легаси-формат `wdtt://ip:dtls:wg:local:pass:hash` тоже поддержан.
 
-### 1.4. Что переиспользуется / не переносится
+### 1.4. Структура переиспользования и разделение модулей
 
-**Переносится (в неизменном виде):** весь `go_client` (34 файла Go) как
-`wdtt-go/` — это и есть механизм WDTT; Kotlin-обвязка туннеля:
-`TunFdBridge`, `RawTunVpnService`, `RawTunEngine`, `WireGuardHelper`
-(GoBackend), `BypassRoutes` (split tunneling), `SecureStringStore`,
-`PeerAddress`, `NetworkDns`, паттерн парсинга stdout в `TunnelManager`.
-
-**Не переносится (по ТЗ первой версии):** серверная часть `server/`,
-SSH-деплой на VPS (`jsch`, `DeployManager`, `AdminApiClient`), Telegram-бот,
-автообновление APK, WebView-капча ручного режима сохраняется, а
-admin-панель/exceptions — нет.
-
-**Адаптируется:** UI (новый, Material 3, два режима), менеджер профилей →
-менеджер серверов/подписок, SettingsStore → общий AppSettings + engine-params,
-парсинг подписок → расширяемая система парсеров (vless/hy2/qwdtt).
+- **`wdtt-go/`** → нативный Go-клиент `libwdtt.so` (механизм VK TURN, RTP-obfs AEAD, диспетчер, `rawtun` / `vpn` / `socks`).
+- **`engine-wdtt/`** → `WdttEngine`, `WdttParamsCodec` (в т.ч. выбор целевого порта по режиму), `RawTunEngine` / `RawTunVpnService` / `TunFdBridge`, `WdttWireGuardHelper`.
+- **`engine-universal/`** → `UniversalEngine` (`libbox.aar` sing-box + `libxray.so` XHTTP-мост).
+- **`app/deploy/` & `ui/deploy/`** → собственный слой деплоя и администрирования независимого движка [`turnplus-server`](https://github.com/skywhyzer/turnplus-server): `SshDeployer` (JSch SSH/SFTP, встроенные бинарники из `assets/` или GitHub Releases), `ServerAdminClient` (HTTPS Admin API + SHA-256 certificate pinning), `ManagedServersStore` (синхронизация с `ServerRegistry`, включая VK-хеши и порты).
 
 ### 1.5. Лицензионные ограничения
 
@@ -259,9 +248,8 @@ Raw: fd→SCM_RIGHTS→Go-процесс]
 - После перезагрузки устройства туннель не поднимается автоматически
   (первая версия; задокументировано).
 
-## 4. Ограничения первой версии (по ТЗ)
+## 4. Границы ответственности и ограничения
 
-Нет: серверной части/деплоя VPS, backend/Remnawave, авторизации/кабинета,
-платежей, admin-панели. Всё пользовательское — локально. WDTT требует
-действующих параметров VK TURN (хеш живого звонка) и доступный
-wdtt-сервер — приложение их не создаёт, только потребляет.
+- Проект разделён на два направления: клиент (`turnplus-client`) и сервер (`turnplus-server`). В приложении реализован локальный SSH/SFTP-деплой и управление своим `turnplus-server` через Admin API, при этом сторонний SaaS-бэкенд / биллинг / Remnawave не используются.
+- Пользовательские серверы, подписки и SSH/Admin-учётные данные хранятся локально (`DataStore` + `AndroidKeyStore`).
+- Режим WDTT требует действующий VK-хеш звонка (можно указать глобально в Настройках, прямо в карточке на Главной или в настройках развёрнутого VPS).

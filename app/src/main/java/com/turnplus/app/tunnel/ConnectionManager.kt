@@ -10,9 +10,11 @@ import android.content.pm.PackageManager
 import android.net.VpnService
 import android.os.Build
 import android.provider.Settings
+import com.turnplus.app.deploy.ManagedServersStore
 import com.turnplus.app.logging.AppLogger
 import com.turnplus.app.servers.ServerRegistry
 import com.turnplus.app.settings.AppSettings
+import com.turnplus.app.subscription.normalizeVkHashes
 import com.turnplus.core.engine.EngineStartConfig
 import com.turnplus.core.engine.EngineState
 import com.turnplus.core.engine.EngineStats
@@ -611,7 +613,21 @@ object ConnectionManager {
         settings: AppSettings,
         server: WdttServer,
     ): WdttParams {
-        val vkHashes = server.vkHashes.ifBlank { settings.globalVkHashes().first() }
+        var vkHashes = normalizeVkHashes(server.vkHashes)
+            .ifBlank { normalizeVkHashes(settings.globalVkHashes().first()) }
+        if (vkHashes.isBlank()) {
+            val managedList = ManagedServersStore(context).servers().first()
+            val peerHost = server.peer.substringBefore(':').trim()
+            val match = managedList.firstOrNull { it.clientServerId == server.id && it.vkHashes.isNotBlank() }
+                ?: managedList.firstOrNull {
+                    it.host.trim().equals(peerHost, ignoreCase = true) && it.vkHashes.isNotBlank()
+                }
+            val recovered = normalizeVkHashes(match?.vkHashes.orEmpty())
+            if (recovered.isNotBlank()) {
+                vkHashes = recovered
+                ServerRegistry(context).updateWdttServer(server.copy(vkHashes = recovered))
+            }
+        }
         val override = settings.wdttOverrideParams()
         return server.toParams(
             deviceId = deviceId(context),

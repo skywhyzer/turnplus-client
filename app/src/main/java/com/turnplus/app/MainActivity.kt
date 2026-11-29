@@ -42,6 +42,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import com.turnplus.app.settings.AppSettings
 import com.turnplus.app.tunnel.ConnectionManager
 import com.turnplus.app.tunnel.TunnelService
+import com.turnplus.app.ui.deploy.DeployScreen
 import com.turnplus.app.ui.diagnostics.DiagnosticsScreen
 import com.turnplus.app.ui.home.HomeScreen
 import com.turnplus.app.ui.logs.LogsScreen
@@ -83,6 +84,7 @@ private enum class MainTab(val label: String, val icon: ImageVector) {
 private enum class OverlayScreen {
     DIAGNOSTICS,
     SETTINGS,
+    DEPLOY,
 }
 
 @Composable
@@ -162,6 +164,13 @@ fun AppScaffold(activity: ComponentActivity) {
             )
         }
 
+        OverlayScreen.DEPLOY -> {
+            DeployScreen(
+                context = context,
+                onBack = { activeOverlay = null },
+            )
+        }
+
         null -> {
             Scaffold(
                 bottomBar = {
@@ -198,12 +207,14 @@ fun AppScaffold(activity: ComponentActivity) {
                             onOpenDiagnostics = { activeOverlay = OverlayScreen.DIAGNOSTICS },
                             onOpenSettings = { activeOverlay = OverlayScreen.SETTINGS },
                             onOpenSubscriptions = { selectedTab = MainTab.SUBSCRIPTIONS },
+                            onOpenDeploy = { activeOverlay = OverlayScreen.DEPLOY },
                         )
 
                         MainTab.SUBSCRIPTIONS -> SubscriptionsScreen(
                             context = context,
                             onOpenDiagnostics = { activeOverlay = OverlayScreen.DIAGNOSTICS },
                             onOpenSettings = { activeOverlay = OverlayScreen.SETTINGS },
+                            onOpenDeploy = { activeOverlay = OverlayScreen.DEPLOY },
                         )
 
                         MainTab.LOGS -> LogsScreen(context)

@@ -38,8 +38,14 @@ object WdttParamsCodec {
     /** Потолок потоков Go-клиента (go_client/main.go, maxWorkers). */
     const val MAX_TOTAL_WORKERS = 162
 
-    /** Порт DTLS-листенера wdtt-server по умолчанию (для -ping-only). */
+    /** Порт DTLS-листенера wdtt-server по умолчанию (для -ping-only и VPN/SOCKS). */
     const val DEFAULT_PEER_PORT = 56000
+
+    /** Порт Direct-листенера (RTP-obfs без DTLS) по умолчанию. */
+    const val DEFAULT_DIRECT_PORT = 56002
+
+    /** Порт Raw-листенера (Raw IP поверх RTP-obfs) по умолчанию. */
+    const val DEFAULT_RAW_PORT = 56003
 
     /** Результат расчёта лимитов воркеров (перенос строк 418-425 оригинала). */
     data class WorkerLimits(
@@ -152,7 +158,48 @@ object WdttParamsCodec {
         val trimmed = peer.trim()
         if (trimmed.isEmpty()) return trimmed
         if (hasExplicitPort(trimmed)) return trimmed
-        return "$trimmed:$defaultPort"
+        val formattedHost = if (trimmed.contains(':') && !trimmed.startsWith("[")) "[$trimmed]" else trimmed
+        return "$formattedHost:$defaultPort"
+    }
+
+    /** Заменяет порт у [peer] на [newPort], сохраняя хост (в т.ч. IPv6 в скобках). */
+    fun withPeerPort(peer: String, newPort: Int): String {
+        val trimmed = peer.trim()
+        if (trimmed.isEmpty()) return trimmed
+        val host = peerHost(trimmed)
+        val formattedHost = if (host.contains(':')) "[$host]" else host
+        return "$formattedHost:$newPort"
+    }
+
+    /** Извлекает порт из diagPorts вида "dtls=56000,direct=56002,raw=56003". */
+    fun parseDiagPort(diagPorts: String, key: String): Int? {
+        if (diagPorts.isBlank()) return null
+        val target = key.trim().lowercase()
+        return diagPorts.split(',')
+            .asSequence()
+            .mapNotNull { entry ->
+                val parts = entry.split('=', limit = 2)
+                if (parts.size == 2 && parts[0].trim().lowercase() == target) {
+                    parts[1].trim().toIntOrNull()?.takeIf { it in 1..65535 }
+                } else {
+                    null
+                }
+            }
+            .firstOrNull()
+    }
+
+    /** Итоговый -peer с портом нужного слушателя сервера (raw=56003 / direct=56002 / dtls=56000). */
+    fun effectivePeer(params: WdttParams): String {
+        val trimmed = params.peer.trim()
+        if (trimmed.isEmpty()) return trimmed
+        return when {
+            params.connectionMode == WdttConnectionMode.RAW_TUNNEL ->
+                withPeerPort(trimmed, parseDiagPort(params.diagPorts, "raw") ?: DEFAULT_RAW_PORT)
+            params.noDtls ->
+                withPeerPort(trimmed, parseDiagPort(params.diagPorts, "direct") ?: DEFAULT_DIRECT_PORT)
+            else ->
+                ensurePeerPort(trimmed, parseDiagPort(params.diagPorts, "dtls") ?: DEFAULT_PEER_PORT)
+        }
     }
 
     // ==================== Сборка CLI (перенос строк 446-570) ====================
@@ -170,7 +217,7 @@ object WdttParamsCodec {
 
         val cmd = mutableListOf(
             binaryPath,
-            "-peer", params.peer,
+            "-peer", effectivePeer(params),
             "-vk", hashList.joinToString(","),
             "-n", limits.totalWorkers.toString(),
             "-listen", "127.0.0.1:${params.listenPort}"
@@ -202,7 +249,7 @@ object WdttParamsCodec {
         cmd.add("-obfs")
         cmd.add(normalizeObfsMode(params.obfsMode))
 
-        if (params.noDtls) {
+        if (params.noDtls && params.connectionMode != WdttConnectionMode.RAW_TUNNEL) {
             cmd.add("-notls")
         }
 

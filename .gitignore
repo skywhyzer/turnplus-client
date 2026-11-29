@@ -11,6 +11,7 @@ build/
 local.properties
 # Нативные бинарники WDTT собираются скриптами, не хранятся в git
 app/src/main/jniLibs/
+app/src/main/assets/turnplus-server-linux-*
 # libbox.aar (sing-box) хранится в git: сборка требует gomobile+NDK+20 минут
 !engine-universal/libs/libbox.aar
 !gradle/wrapper/gradle-wrapper.jar

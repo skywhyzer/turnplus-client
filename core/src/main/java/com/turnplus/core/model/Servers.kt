@@ -84,32 +84,48 @@ data class WdttServer(
         vkAuthMode: String,
         vkAnonPath: String,
         captchaMode: String,
-    ): WdttParams = WdttParams(
-        peer = peer,
-        vkHashes = vkHashes,
-        password = password,
-        workersPerHash = workersPerHash,
-        listenPort = listenPort,
-        connectionMode = mode,
-        vkAuthMode = vkAuthMode,
-        vkAnonPath = vkAnonPath,
-        captchaMode = captchaMode,
-        obfsMode = obfsMode,
-        noDtls = noDtls,
-        turnTransport = turnTransport,
-        turnHosts = turnHosts,
-        goDns = goDns,
-        diagKey = diagKey,
-        diagPorts = buildString {
-            if (directPort > 0) append("direct=$directPort")
-            if (rawPort > 0) {
-                if (isNotEmpty()) append(",")
-                append("raw=$rawPort")
-            }
-        },
-        deviceId = deviceId,
-        displayName = name,
-    )
+    ): WdttParams {
+        val isRaw = mode == WdttConnectionMode.RAW_TUNNEL
+        val effectiveNoDtls = !isRaw && noDtls
+        val explicitDtlsPort = explicitPeerPort(peer) ?: 56000
+        val effectiveDirectPort = directPort.takeIf { it in 1..65535 } ?: 56002
+        val effectiveRawPort = rawPort.takeIf { it in 1..65535 } ?: 56003
+        return WdttParams(
+            peer = peer,
+            vkHashes = vkHashes,
+            password = password,
+            workersPerHash = workersPerHash,
+            listenPort = listenPort,
+            connectionMode = mode,
+            vkAuthMode = vkAuthMode,
+            vkAnonPath = vkAnonPath,
+            captchaMode = captchaMode,
+            obfsMode = obfsMode,
+            noDtls = effectiveNoDtls,
+            turnTransport = turnTransport,
+            turnHosts = turnHosts,
+            goDns = goDns,
+            diagKey = diagKey,
+            diagPorts = "dtls=$explicitDtlsPort,direct=$effectiveDirectPort,raw=$effectiveRawPort",
+            deviceId = deviceId,
+            displayName = name,
+        )
+    }
+
+    private fun explicitPeerPort(value: String): Int? {
+        val trimmed = value.trim()
+        if (trimmed.isEmpty()) return null
+        if (trimmed.startsWith("[")) {
+            val close = trimmed.indexOf(']')
+            if (close == -1 || trimmed.length <= close + 1 || trimmed[close + 1] != ':') return null
+            return trimmed.substring(close + 2).toIntOrNull()?.takeIf { it in 1..65535 }
+        }
+        val lastColon = trimmed.lastIndexOf(':')
+        if (lastColon <= 0) return null
+        val portPart = trimmed.substring(lastColon + 1)
+        if (portPart.isEmpty() || !portPart.all(Char::isDigit)) return null
+        return portPart.toIntOrNull()?.takeIf { it in 1..65535 }
+    }
 }
 
 /**

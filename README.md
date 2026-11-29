@@ -1,11 +1,8 @@
 # TURNPLUS Client
 
-TURNPLUS Client — универсальный Android VPN-клиент с двумя независимыми
-движками и единым тёмным интерфейсом (Android 10+ / API 29–35).
+Android-клиент в экосистеме **TurnApp** (**два независимых направления**: [`turnplus-client`](https://github.com/skywhyzer/turnplus-client) и [`turnplus-server`](https://github.com/skywhyzer/turnplus-server)) с двумя VPN-движками, встроенным деплоем собственного сервера и тёмным интерфейсом на Compose Material 3 (Android 10+ / API 29–35).
 
-> **Статус: `v0.1.0-alpha.1` (Super Alpha).**  
-> Ранняя альфа-сборка для тестирования на реальных устройствах: основные режимы
-> и транспорты работают, возможны шероховатости UX и баги на отдельных прошивках.
+> **Связанное направление**: Независимый Go-движок сервера [`turnplus-server`](https://github.com/skywhyzer/turnplus-server) (DTLS + WG, Direct no-DTLS, Raw-IP TUN, HTTPS Admin API).
 
 ## Скриншоты
 
@@ -21,52 +18,39 @@ TURNPLUS Client — универсальный Android VPN-клиент с дв�
 
 ### Режим A. TURNPLUS / WDTT
 
-Основной режим: механизм WDTT, перенесённый из qWDTT
-(GPL-3.0, см. [NOTICE](NOTICE) о происхождении). Трафик передаётся
-зашифрованным через TURN-инфраструктуру звонков VK и выпускается в интернет
-через ваш wdtt-сервер (VPS).
+Механизм WDTT, перенесённый из qWDTT (GPL-3.0, см. [NOTICE](NOTICE)): трафик шифруется (`WDTT-WRAP-v1`, ChaCha20-Poly1305 AEAD в RTP-заголовках OPUS/Video) и идёт через TURN-инфраструктуру звонков VK на сервер `turnplus-server` (или любой совместимый WDTT-сервер).
 
-- Оригинальный сетевой механизм сохранён без изменений (Go-модуль
-  `wdtt-go/`, бинарник `libwdtt.so` запускается как отдельный процесс).
-- Совместимость с существующими конфигурациями WDTT: ссылки
-  `qwdtt://config?...`, legacy `wdtt://...`, JSON-профили, подписки
-  qWDTT-формата (`?format=json`, включая TURNPLUS-панель).
-- Три транспорта на устройстве: **VPN (WireGuard)**, **Raw-IP (TUN → Go без WG)**,
-  **локальный SOCKS5**.
-- Параметризуемые ключ VK-звонка, пароль подключения, свои TURN-адреса,
-  обход Smart Captcha (автоматический режим решения в Go), DNS для VK.
+- Go-клиент `wdtt-go/` собирается в бинарник `libwdtt.so` и запускается отдельным процессом.
+- Поддерживаются три транспорта на устройстве и три порта сервера:
+  - **VPN (WireGuard)** поверх DTLS (`:56000/udp`) или Direct no-DTLS (`:56002/udp`)
+  - **Raw-IP (TUN → Go без WireGuard)** на raw-слушатель (`:56003/udp`)
+  - **Локальный SOCKS5** (`127.0.0.1:1080`)
+- Совместимость со ссылками `qwdtt://config?...`, legacy `wdtt://...`, JSON-профилями и подписками qWDTT-формата (`?format=json`).
+- Быстрая правка VK-хеша прямо с карточки сервера на Главной и автосинхронизация с развёрнутыми серверами.
 
 ### Режим B. Universal VPN
 
-Универсальный клиент на базе **sing-box 1.15.0** (`libbox.aar`, `sing-tun`)
-и **XTLS/Xray-core** (`libxray.so`, локальный SOCKS5-мост в TUN для XHTTP):
+Универсальный клиент на базе **sing-box** (`libbox.aar`, `sing-tun`) и **XTLS/Xray-core** (`libxray.so`, локальный SOCKS5-мост в TUN для XHTTP):
 
-- **VLESS** (`TLS`, `REALITY`, транспорты `tcp`, `ws`, `grpc`, **`xhttp` / `splithttp`** в режимах `auto`, `packet-up`, `stream-up`, `stream-one`).
+- **VLESS** (`TLS`, `REALITY`, транспорты `tcp`, `ws`, `grpc`, `xhttp` / `splithttp` в режимах `auto`, `packet-up`, `stream-up`, `stream-one`).
 - **Hysteria2**.
-- Подписки: plain/base64-списки и индивидуальные ссылки `vless://` / `hysteria2://`,
-  передача HWID-заголовков (`x-hwid`, `x-device-os`, `x-ver-os`, `x-device-model`).
+- Подписки: plain/base64-списки и индивидуальные ссылки `vless://` / `hysteria2://`, отправка HWID-заголовков (`x-hwid`, `x-device-os`, `x-ver-os`, `x-device-model`).
 
-## Возможности
+## Деплой и управление своим сервером (`turnplus-server`)
 
-- **Главная**: выбор серверов прямо на главном экране, кнопка подключения внизу
-  и переключатель `WDTT` / `Universal` (показывается автоматически, когда
-  добавлены серверы обоих типов).
-- **Подписки**: несколько подписок одновременно, ручное и фоновое
-  автообновление (интервал настраивается), сохранение последней рабочей
-  конфигурации при сбое обновления.
-- **Диагностика**: реальная проверка доступности всех или выбранного сервера
-  (WDTT — DTLS-ping через VK TURN; Universal — реальный HTTP-зонд через
-  эфемерный `sing-box` / `libxray.so`), классификация ошибок и автовыбор лучшего.
-- **Split tunneling**: режимы «только выбранные приложения» / «все, кроме
-  выбранных» + bypass-маршруты (домены/IP/CIDR с авто-резолвом).
-- **Логи**: терминальная карточка событий с поиском, фильтрацией по уровню,
-  копированием, экспортом в TXT и маскировкой секретов; опция автоматического
-  перехода в логи при нажатии «Подключить».
+В приложение встроен раздел **«Свой сервер»** (`DeployScreen`, иконка облака в шапке):
 
-## Установка альфа-сборки
+- **Установка по SSH/SFTP** (`jsch` + `assets/turnplus-server-linux-{amd64,arm64}` + `turnplus-deploy.sh`): поднимает `turnplus-server` как `systemd`-сервис, настраивает NAT/BBR/файрвол и автоматически добавляет сервер в клиент.
+- **HTTPS Admin API** (`ServerAdminClient` с TLS certificate pinning): телеметрия VPS (аптайм, активные подключения, память, порты), выдача/продление/отзыв клиентских доступов, генерация ссылок `qwdtt://config`.
 
-Скачайте APK со страницы [Releases](https://github.com/skywhyzer/turnplus-client/releases)
-(тег `v0.1.0-alpha.1`) и установите на устройство с Android 10+.
+## Возможности клиента
+
+- **Главная**: выбор сервера в один тап, кнопка подключения внизу, быстрая правка VK-хеша и переключатель `WDTT` / `Universal`.
+- **Настройки**: компактный основной список + сворачиваемые «Расширенные настройки» и «Детали подключения».
+- **Подписки**: несколько подписок, ручное и фоновое автообновление, сохранение рабочей конфигурации при ошибке.
+- **Диагностика**: DTLS-ping через VK TURN для WDTT и реальный HTTP-зонд через `sing-box` / `libxray.so` для Universal.
+- **Split tunneling**: списки приложений + bypass-маршруты (домены/IP/CIDR).
+- **Логи**: поиск, фильтры, копирование, экспорт в TXT, маскировка секретов.
 
 ## Сборка из исходников
 
@@ -74,35 +58,23 @@ TURNPLUS Client — универсальный Android VPN-клиент с дв�
 
 ```powershell
 # 1) Сборка libwdtt.so (Go + Android NDK)
-scripts/build-wdtt-libs.ps1          # Windows (или scripts/build-wdtt-libs.sh на Linux/macOS)
+powershell -ExecutionPolicy Bypass -File .\scripts\build-wdtt-libs.ps1
 
-# 2) Сборка libxray.so (требует клонированный ../third_party/xray-core)
-scripts/build-xray-libs.ps1          # Windows (или scripts/build-xray-libs.sh на Linux/macOS)
+# 2) Вложить бинарники сервера из ../turnplus-server/dist в assets/ (для встроенного SSH-деплоя)
+powershell -ExecutionPolicy Bypass -File .\scripts\bundle-server-assets.ps1
 
-# 3) libbox.aar уже в репозитории (engine-universal/libs/libbox.aar);
-#    пересборка при необходимости: scripts/build-universal-libs.ps1
-
-# 4) APK
-gradlew.bat assembleDebug            # или :app:assembleRelease
+# 3) Сборка APK и запуск юнит-тестов
+.\gradlew.bat :app:assembleDebug :app:testDebugUnitTest --no-daemon
 ```
 
-## Ограничения текущей альфа-версии
+## Ограничения
 
-- Серверная часть не входит в клиент: используются существующие WDTT- и
-  VLESS/Hysteria2-серверы и подписки.
-- Для WDTT требуются действующий хеш VK-звонка и доступный wdtt-сервер.
-- Режим аккаунта VK (авторизация WebView) и ручное WebView-решение капчи
-  не перенесены: используется анонимный режим с автоматическим решением
-  Smart Captcha в Go (RJS).
-- IPv6-обход в split tunneling не поддерживается (как в qWDTT); смена
-  bypass-списков в Raw-режиме применяется при следующем подключении.
+- Для режима WDTT требуются действующий хеш VK-звонка и доступный `turnplus-server` / WDTT-сервер.
+- Режим аккаунта VK (авторизация WebView) и ручное WebView-решение капчи не перенесены: используется анонимный режим с автоматическим решением Smart Captcha в Go (RJS).
+- IPv6-обход в split tunneling не поддерживается (как в qWDTT); смена bypass-списков в Raw-режиме применяется при следующем подключении.
 
 ## Происхождение и лицензия
 
-- Механизм WDTT перенесён из [qWDTT](https://github.com/SpaceNeuroX/proxy-turn-vk-android)
-  (развитие оригинального WDTT от amurcanov). TURNPLUS Client распространяется по
-  лицензии [GPL-3.0](LICENSE); детали заимствований и сторонних лицензий — в [NOTICE](NOTICE).
-- Universal-движок: [sing-box](https://github.com/SagerNet/sing-box) (GPL-3.0,
-  `experimental/libbox`) и [XTLS/Xray-core](https://github.com/XTLS/Xray-core)
-  (MPL-2.0, VLESS XHTTP).
+- Механизм WDTT перенесён из [qWDTT](https://github.com/SpaceNeuroX/proxy-turn-vk-android) (развитие оригинального WDTT от amurcanov). TURNPLUS Client распространяется по лицензии [GPL-3.0](LICENSE); детали заимствований и сторонних лицензий — в [NOTICE](NOTICE).
+- Universal-движок: [sing-box](https://github.com/SagerNet/sing-box) (GPL-3.0, `experimental/libbox`) и [XTLS/Xray-core](https://github.com/XTLS/Xray-core) (MPL-2.0, VLESS XHTTP).
 - WireGuard на Android: [wireguard-android](https://github.com/WireGuard/wireguard-android) (Apache-2.0).

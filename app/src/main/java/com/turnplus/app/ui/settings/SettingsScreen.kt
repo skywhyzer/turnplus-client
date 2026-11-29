@@ -1,28 +1,35 @@
 // TURNPLUS Client — UI: экран «Настройки» (Material 3, тёмная тема).
-// Все значения — через AppSettings (DataStore): чтение флоу-геттерами,
-// запись suspend set-функциями из корутин. Экран только отображает
-// состояние и пишет изменения, движки читают настройки сами.
+// Основные параметры всегда под рукой; тонкая настройка протокола, bypass-списков
+// и логов аккуратно убрана в раскрывающиеся блоки «Дополнительно».
 @file:OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 
 package com.turnplus.app.ui.settings
 
 import android.content.Context
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.outlined.ExpandLess
+import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.turnplus.app.settings.AppSettings
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
-/** Значения DNS, выбираемые чипами; всё остальное — «Свой». */
 private val KNOWN_DNS = listOf("yandex", "cloudflare", "google", "operator")
 
 @Composable
@@ -31,9 +38,7 @@ fun SettingsScreen(
     onBack: (() -> Unit)? = null,
 ) {
     val appSettings = remember { AppSettings(context) }
-    val scope = rememberCoroutineScope()
 
-    // Чтение: все настройки как состояние из флоу.
     val connectionMode by remember(appSettings) { appSettings.connectionMode() }.collectAsState(initial = "")
     val obfs by remember(appSettings) { appSettings.obfsMode() }.collectAsState(initial = "")
     val noDtls by remember(appSettings) { appSettings.noDtls() }.collectAsState(initial = false)
@@ -56,7 +61,14 @@ fun SettingsScreen(
     val selectedAppCount = remember(appPackages) {
         appPackages.split(',').count { it.isNotBlank() }
     }
+    val bypassCount = remember(bypassRules) {
+        bypassRules.lines().count { it.isNotBlank() }
+    }
     var showAppsPicker by remember { mutableStateOf(false) }
+
+    var wdttExpanded by remember { mutableStateOf(false) }
+    var bypassExpanded by remember { mutableStateOf(false) }
+    var extraExpanded by remember { mutableStateOf(false) }
 
     Scaffold(
         topBar = {
@@ -83,162 +95,180 @@ fun SettingsScreen(
                 .fillMaxSize()
                 .padding(padding)
                 .verticalScroll(rememberScrollState())
-                .padding(16.dp),
+                .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             if (onBack == null) {
                 Text("Настройки", style = MaterialTheme.typography.headlineSmall)
             }
 
-            // ——— Режим WDTT ———
-            SectionCard("Режим WDTT") {
+            // ——— Режим WDTT (основное) ———
+            SectionCard("Подключение WDTT") {
                 ChoiceRow(
-                    label = "Режим подключения",
-                    subtitle = "Как поднимается туннель на устройстве",
+                    label = "Транспорт на устройстве",
+                    subtitle = "VPN (WireGuard) — стандартный, Raw TUN — быстрее и легче",
                     options = listOf("vpn" to "VPN", "rawtun" to "Raw TUN", "socks" to "SOCKS"),
                     selected = connectionMode,
                 ) { value -> appSettings.setConnectionMode(value) }
 
-                ChoiceRow(
-                    label = "Обфускация RTP",
-                    subtitle = "Тип медиа-трафика для маскировки",
-                    options = listOf("audio" to "Audio", "video" to "Video"),
-                    selected = obfs,
-                ) { value -> appSettings.setObfsMode(value) }
-
                 SwitchRow(
-                    title = "Без DTLS",
-                    subtitle = "Прямой режим, без DTLS-рукопожатия",
+                    title = "Быстрый режим (без DTLS)",
+                    subtitle = "Убирает двойное шифрование — выше скорость на слабых VPS",
                     checked = noDtls,
                 ) { checked -> appSettings.setNoDtls(checked) }
 
-                ChoiceRow(
-                    label = "Транспорт TURN",
-                    options = listOf("udp" to "UDP", "tcp" to "TCP"),
-                    selected = turnTransport,
-                ) { value -> appSettings.setTurnTransport(value) }
-
                 SettingsTextField(
-                    label = "TURN-хосты",
-                    value = turnHosts,
-                    placeholder = "хосты TURN, через запятую",
-                ) { value -> appSettings.setTurnHosts(value) }
-
-                DnsRow(current = goDns) { value -> appSettings.setGoDnsPreset(value) }
-
-                SettingsTextField(
-                    label = "VK-хеши (глобальные)",
+                    label = "Общие VK-хеши (запасные)",
                     value = globalVkHashes,
-                    placeholder = "хеш звонка VK, по одному на строку (до 6)",
-                    multiline = true,
+                    placeholder = "ссылка vk.com/call/join/... или хеш",
+                    multiline = false,
                 ) { value -> appSettings.setGlobalVkHashes(value) }
 
-                ChoiceRow(
-                    label = "Путь анонимного VK",
-                    subtitle = "Способ получения анонимного токена",
-                    options = listOf("vkcalls" to "VK Calls", "legacy" to "Legacy"),
-                    selected = vkAnonPath,
-                ) { value -> appSettings.setVkAnonPath(value) }
+                val wdttSummary = buildString {
+                    append(if (obfs == "video") "Video" else "Audio")
+                    append(" · ")
+                    append(if (turnTransport == "tcp") "TCP" else "UDP")
+                    if (goDns.isNotBlank()) append(" · $goDns")
+                }
+                ExpandableSubsection(
+                    title = "Тонкая настройка протокола",
+                    summary = wdttSummary,
+                    expanded = wdttExpanded,
+                    onToggle = { wdttExpanded = !wdttExpanded },
+                ) {
+                    ChoiceRow(
+                        label = "Обфускация RTP",
+                        subtitle = "Тип медиа-трафика для маскировки",
+                        options = listOf("audio" to "Audio", "video" to "Video"),
+                        selected = obfs,
+                    ) { value -> appSettings.setObfsMode(value) }
 
-                // Капча решается Go-клиентом — только отображение.
-                ReadOnlyRow(title = "Режим капчи", subtitle = "Авто (Go) · решается движком автоматически")
+                    ChoiceRow(
+                        label = "Транспорт TURN",
+                        options = listOf("udp" to "UDP", "tcp" to "TCP"),
+                        selected = turnTransport,
+                    ) { value -> appSettings.setTurnTransport(value) }
+
+                    SettingsTextField(
+                        label = "Свои TURN-хосты",
+                        value = turnHosts,
+                        placeholder = "хосты через запятую (необязательно)",
+                    ) { value -> appSettings.setTurnHosts(value) }
+
+                    DnsRow(current = goDns) { value -> appSettings.setGoDnsPreset(value) }
+
+                    ChoiceRow(
+                        label = "Путь анонимного VK",
+                        options = listOf("vkcalls" to "VK Calls", "legacy" to "Legacy"),
+                        selected = vkAnonPath,
+                    ) { value -> appSettings.setVkAnonPath(value) }
+
+                    ReadOnlyRow(title = "Режим капчи", subtitle = "Авто (Go) · решается движком")
+                }
             }
 
             // ——— Split tunneling ———
-            SectionCard("Split tunneling") {
+            SectionCard("Приложения и маршруты") {
                 val filterHint = if (appFilterMode == "whitelist") {
-                    "Выбранные приложения пойдут ЧЕРЕЗ VPN"
+                    "Только выбранные приложения пойдут через VPN"
                 } else {
-                    "Выбранные приложения пойдут МИМО VPN"
+                    "Выбранные приложения пойдут напрямую (мимо VPN)"
                 }
                 ChoiceRow(
                     label = "Фильтр приложений",
                     subtitle = filterHint,
                     options = listOf(
-                        "blacklist" to "Чёрный список",
-                        "whitelist" to "Белый список",
+                        "blacklist" to "Исключить",
+                        "whitelist" to "Только выбранные",
                     ),
                     selected = appFilterMode,
                 ) { value -> appSettings.setAppFilterMode(value) }
 
-                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(
-                        onClick = { showAppsPicker = true },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) { Text("Выбрать приложения…") }
-                    Text(
-                        "Выбрано: $selectedAppCount",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                OutlinedButton(
+                    onClick = { showAppsPicker = true },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(10.dp),
+                ) {
+                    Text("Выбрать приложения · $selectedAppCount")
                 }
 
-                SettingsTextField(
-                    label = "Bypass-правила",
-                    value = bypassRules,
-                    placeholder = "домены/IP/CIDR — по одному правилу на строку",
-                    multiline = true,
-                ) { value -> appSettings.setBypassRules(value) }
+                ExpandableSubsection(
+                    title = "Исключения по доменам / IP (Bypass)",
+                    summary = if (bypassCount == 0) "нет правил" else "правил: $bypassCount",
+                    expanded = bypassExpanded,
+                    onToggle = { bypassExpanded = !bypassExpanded },
+                ) {
+                    SettingsTextField(
+                        label = "Bypass-правила",
+                        value = bypassRules,
+                        placeholder = "домены/IP/CIDR — по одному на строку",
+                        multiline = true,
+                    ) { value -> appSettings.setBypassRules(value) }
 
-                SwitchRow(
-                    title = "Автообновление bypass",
-                    subtitle = "Периодически обновлять резолв доменных правил",
-                    checked = bypassAutoRefresh,
-                ) { checked -> appSettings.setBypassAutoRefresh(checked) }
+                    SwitchRow(
+                        title = "Автообновление bypass",
+                        subtitle = "Периодически обновлять DNS-резолв доменов",
+                        checked = bypassAutoRefresh,
+                    ) { checked -> appSettings.setBypassAutoRefresh(checked) }
+                }
             }
 
-            // ——— Подписки ———
-            SectionCard("Подписки") {
-                val hoursOptions = listOf(
-                    "0" to "Выкл", "2" to "2 ч", "4" to "4 ч",
-                    "6" to "6 ч", "12" to "12 ч", "24" to "24 ч",
-                )
-                val selectedHours =
-                    if (autoRefreshHours in listOf(0, 2, 4, 6, 12, 24)) autoRefreshHours.toString() else ""
-                ChoiceRow(
-                    label = "Автообновление подписок",
-                    subtitle = "Как часто обновлять подписки в фоне",
-                    options = hoursOptions,
-                    selected = selectedHours,
-                ) { value -> appSettings.setSubscriptionsAutoRefreshHours(value.toInt()) }
-            }
-
-            // ——— Подключение ———
-            SectionCard("Подключение") {
+            // ——— Поведение и логи ———
+            SectionCard("Поведение") {
                 SwitchRow(
                     title = "Автоподключение",
-                    subtitle = "Подключаться при запуске приложения",
+                    subtitle = "Подключаться автоматически при запуске",
                     checked = autoConnect,
                 ) { checked -> appSettings.setAutoConnect(checked) }
 
                 SwitchRow(
-                    title = "Автовыбор сервера",
-                    subtitle = "Выбирать лучший сервер автоматически",
+                    title = "Автовыбор лучшего сервера",
+                    subtitle = "По результатам последней проверки задержки",
                     checked = autoSelectBest,
                 ) { checked -> appSettings.setAutoSelectBest(checked) }
 
-                SwitchRow(
-                    title = "Открывать логи при подключении",
-                    subtitle = "После нажатия «Подключить» сразу переходить в логи",
-                    checked = openLogsOnConnect,
-                ) { checked -> appSettings.setOpenLogsOnConnect(checked) }
-            }
+                val extraSummary = buildString {
+                    append(if (autoRefreshHours <= 0) "Подписки: выкл" else "Подписки: ${autoRefreshHours}ч")
+                    if (logMaxEntries > 0) append(" · Логи: $logMaxEntries")
+                }
+                ExpandableSubsection(
+                    title = "Подписки и журнал логов",
+                    summary = extraSummary,
+                    expanded = extraExpanded,
+                    onToggle = { extraExpanded = !extraExpanded },
+                ) {
+                    val hoursOptions = listOf(
+                        "0" to "Выкл", "2" to "2 ч", "4" to "4 ч",
+                        "6" to "6 ч", "12" to "12 ч", "24" to "24 ч",
+                    )
+                    val selectedHours =
+                        if (autoRefreshHours in listOf(0, 2, 4, 6, 12, 24)) autoRefreshHours.toString() else ""
+                    ChoiceRow(
+                        label = "Автообновление подписок",
+                        options = hoursOptions,
+                        selected = selectedHours,
+                    ) { value -> appSettings.setSubscriptionsAutoRefreshHours(value.toInt()) }
 
-            // ——— Логи ———
-            SectionCard("Логи") {
-                LogLimitRow(current = logMaxEntries) { value -> appSettings.setLogMaxEntries(value) }
-                SwitchRow(
-                    title = "Подробные логи",
-                    subtitle = "Debug-записи движков и протоколов",
-                    checked = detailedLogs,
-                ) { checked -> appSettings.setDetailedLogs(checked) }
+                    SwitchRow(
+                        title = "Открывать логи при подключении",
+                        subtitle = "Сразу переходить во вкладку «Логи»",
+                        checked = openLogsOnConnect,
+                    ) { checked -> appSettings.setOpenLogsOnConnect(checked) }
+
+                    LogLimitRow(current = logMaxEntries) { value -> appSettings.setLogMaxEntries(value) }
+
+                    SwitchRow(
+                        title = "Подробные логи (Debug)",
+                        subtitle = "Детальная отладка движков",
+                        checked = detailedLogs,
+                    ) { checked -> appSettings.setDetailedLogs(checked) }
+                }
             }
 
             Spacer(Modifier.height(8.dp))
         }
     }
 
-    // Диалог выбора приложений (split tunneling).
     if (showAppsPicker) {
         AppsPickerDialog(
             context = context,
@@ -248,10 +278,14 @@ fun SettingsScreen(
     }
 }
 
-/** Секция настроек: тёмная карточка с заголовком. */
 @Composable
 private fun SectionCard(title: String, content: @Composable ColumnScope.() -> Unit) {
-    ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    ) {
         Column(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -259,6 +293,7 @@ private fun SectionCard(title: String, content: @Composable ColumnScope.() -> Un
             Text(
                 title.uppercase(),
                 style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
                 color = MaterialTheme.colorScheme.primary,
             )
             content()
@@ -266,11 +301,62 @@ private fun SectionCard(title: String, content: @Composable ColumnScope.() -> Un
     }
 }
 
-/** Строка «заголовок + описание» без управления (read-only). */
+@Composable
+private fun ExpandableSubsection(
+    title: String,
+    summary: String,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    Column(modifier = Modifier.fillMaxWidth()) {
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(8.dp))
+                .clickable(onClick = onToggle)
+                .padding(vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                )
+                if (!expanded && summary.isNotBlank()) {
+                    Text(
+                        text = summary,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            Icon(
+                imageVector = if (expanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                contentDescription = if (expanded) "Свернуть" else "Развернуть",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        AnimatedVisibility(visible = expanded) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                content = content,
+            )
+        }
+    }
+}
+
 @Composable
 private fun ReadOnlyRow(title: String, subtitle: String) {
     Column(Modifier.fillMaxWidth()) {
-        Text(title, style = MaterialTheme.typography.bodyLarge)
+        Text(title, style = MaterialTheme.typography.bodyMedium)
         Text(
             subtitle,
             style = MaterialTheme.typography.bodySmall,
@@ -279,7 +365,6 @@ private fun ReadOnlyRow(title: String, subtitle: String) {
     }
 }
 
-/** Строка с Switch: подпись слева, выключатель справа. */
 @Composable
 private fun SwitchRow(
     title: String,
@@ -293,7 +378,7 @@ private fun SwitchRow(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f)) {
-            Text(title, style = MaterialTheme.typography.bodyLarge)
+            Text(title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
             Text(
                 subtitle,
                 style = MaterialTheme.typography.bodySmall,
@@ -308,7 +393,6 @@ private fun SwitchRow(
     }
 }
 
-/** Выбор одного значения из фиксированного набора (чипы). */
 @Composable
 private fun ChoiceRow(
     label: String,
@@ -320,9 +404,9 @@ private fun ChoiceRow(
     val scope = rememberCoroutineScope()
     Column(
         modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Text(label, style = MaterialTheme.typography.bodyLarge)
+        Text(label, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
         if (subtitle != null) {
             Text(
                 subtitle,
@@ -335,28 +419,22 @@ private fun ChoiceRow(
                 FilterChip(
                     selected = selected == value,
                     onClick = { scope.launch { onSelect(value) } },
-                    label = { Text(optionLabel) },
+                    label = { Text(optionLabel, maxLines = 1) },
                 )
             }
         }
     }
 }
 
-/** Выбор DNS: предустановки чипами + свой вариант в текстовом поле. */
 @Composable
 private fun DnsRow(current: String, onSet: suspend (String) -> Unit) {
     val scope = rememberCoroutineScope()
     val isCustom = current.isNotBlank() && current !in KNOWN_DNS
     Column(
         modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Text("DNS туннеля", style = MaterialTheme.typography.bodyLarge)
-        Text(
-            "Серверы, используемые внутри VPN",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+        Text("DNS туннеля", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             FilterChip(
                 selected = current == "yandex",
@@ -376,7 +454,7 @@ private fun DnsRow(current: String, onSet: suspend (String) -> Unit) {
             FilterChip(
                 selected = current == "operator",
                 onClick = { scope.launch { onSet("operator") } },
-                label = { Text("Операторский") },
+                label = { Text("Оператор") },
             )
             FilterChip(
                 selected = isCustom,
@@ -394,8 +472,6 @@ private fun DnsRow(current: String, onSet: suspend (String) -> Unit) {
     }
 }
 
-/** Текстовая настройка с дебаунсом записи (400 мс после ввода).
- *  Пока поле не редактировалось, синхронизируется со значением из DataStore. */
 @Composable
 private fun SettingsTextField(
     label: String,
@@ -406,11 +482,9 @@ private fun SettingsTextField(
 ) {
     var text by remember { mutableStateOf(value) }
     var edited by remember { mutableStateOf(false) }
-    // Внешнее значение применяется только пока пользователь не начал ввод.
     LaunchedEffect(value) {
         if (!edited) text = value
     }
-    // Запись в DataStore после паузы в вводе.
     LaunchedEffect(text) {
         if (!edited || text == value) return@LaunchedEffect
         delay(400)
@@ -429,11 +503,10 @@ private fun SettingsTextField(
         },
         singleLine = !multiline,
         minLines = if (multiline) 3 else 1,
-        maxLines = if (multiline) 8 else 1,
+        maxLines = if (multiline) 6 else 1,
     )
 }
 
-/** Слайдер лимита записей лога: 500..5000 с шагом 500. */
 @Composable
 private fun LogLimitRow(current: Int, onCommit: suspend (Int) -> Unit) {
     val scope = rememberCoroutineScope()
@@ -447,7 +520,7 @@ private fun LogLimitRow(current: Int, onCommit: suspend (Int) -> Unit) {
         Row(modifier = Modifier.fillMaxWidth()) {
             Text(
                 "Хранить записей",
-                style = MaterialTheme.typography.bodyLarge,
+                style = MaterialTheme.typography.bodyMedium,
                 modifier = Modifier.weight(1f),
             )
             val shown = (sliderValue / 500f).roundToInt() * 500

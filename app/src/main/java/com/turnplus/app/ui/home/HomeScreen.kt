@@ -27,9 +27,12 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Bolt
+import androidx.compose.material.icons.outlined.CloudUpload
+import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.PowerSettingsNew
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Speed
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -39,11 +42,13 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -61,9 +66,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.turnplus.app.deploy.ManagedServersStore
 import com.turnplus.app.servers.ServerRegistry
 import com.turnplus.app.settings.AppSettings
 import com.turnplus.app.subscription.SubscriptionRepository
+import com.turnplus.app.subscription.normalizeVkHashes
 import com.turnplus.app.tunnel.ConnectionManager
 import com.turnplus.app.tunnel.TunnelService
 import com.turnplus.app.ui.theme.TurnplusColors
@@ -71,6 +78,7 @@ import com.turnplus.core.engine.EngineState
 import com.turnplus.core.model.AppMode
 import com.turnplus.core.model.ProxyProtocol
 import com.turnplus.core.model.ServerEntry
+import com.turnplus.core.model.WdttServer
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 
@@ -81,6 +89,7 @@ fun HomeScreen(
     onOpenDiagnostics: () -> Unit = {},
     onOpenSettings: () -> Unit = {},
     onOpenSubscriptions: () -> Unit = {},
+    onOpenDeploy: () -> Unit = {},
 ) {
     val scope = rememberCoroutineScope()
     val settings = remember(context) { AppSettings(context) }
@@ -97,6 +106,12 @@ fun HomeScreen(
         .collectAsStateWithLifecycle(initialValue = "")
     val selectedProxyId by remember(settings) { settings.selectedProxyServerId() }
         .collectAsStateWithLifecycle(initialValue = "")
+    val globalVkHashes by remember(settings) { settings.globalVkHashes() }
+        .collectAsStateWithLifecycle(initialValue = "")
+    val managedStore = remember(context) { ManagedServersStore(context) }
+    val managedServers by produceState(initialValue = emptyList<com.turnplus.app.deploy.ManagedVpsServer>(), managedStore) {
+        managedStore.servers().collect { value = it }
+    }
 
     val allServers by produceState(initialValue = emptyList<ServerEntry>(), registry) {
         registry.servers().collect { value = it }
@@ -110,6 +125,7 @@ fun HomeScreen(
     var testing by remember { mutableStateOf(false) }
     var autoSelecting by remember { mutableStateOf(false) }
     var serverHint by remember { mutableStateOf<String?>(null) }
+    var editingWdtt by remember { mutableStateOf<WdttServer?>(null) }
 
     val statusColor: Color = when (engineState) {
         EngineState.Connected -> TurnplusColors.terminalGreen
@@ -220,6 +236,12 @@ fun HomeScreen(
                             fontWeight = FontWeight.Bold,
                             modifier = Modifier.weight(1f),
                         )
+                        IconButton(onClick = onOpenDeploy) {
+                            Icon(
+                                imageVector = Icons.Outlined.CloudUpload,
+                                contentDescription = "Свой сервер",
+                            )
+                        }
                         IconButton(onClick = onOpenDiagnostics) {
                             Icon(
                                 imageVector = Icons.Outlined.Speed,
@@ -333,6 +355,28 @@ fun HomeScreen(
                             )
                         }
 
+                        val activeWdtt = (visibleServers.firstOrNull { it.id == activeSelectedId } as? ServerEntry.Wdtt)?.server
+                        val activeHasManagedHash = activeWdtt != null && managedServers.any {
+                            (it.clientServerId == activeWdtt.id || it.host.equals(activeWdtt.peer.substringBefore(':'), ignoreCase = true)) &&
+                                normalizeVkHashes(it.vkHashes).isNotBlank()
+                        }
+                        if (mode == AppMode.WDTT &&
+                            activeWdtt != null &&
+                            normalizeVkHashes(activeWdtt.vkHashes).isBlank() &&
+                            normalizeVkHashes(globalVkHashes).isBlank() &&
+                            !activeHasManagedHash
+                        ) {
+                            OutlinedButton(
+                                onClick = { editingWdtt = activeWdtt },
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            ) {
+                                Icon(Icons.Outlined.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Указать VK-хеш звонка", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+
                         if (stats != null || isOn) {
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                             Row(
@@ -435,8 +479,13 @@ fun HomeScreen(
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
-                            OutlinedButton(onClick = onOpenSubscriptions) {
-                                Text("Перейти в Подписки")
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(onClick = onOpenSubscriptions) {
+                                    Text("Подписки")
+                                }
+                                OutlinedButton(onClick = onOpenDeploy) {
+                                    Text("Свой VPS")
+                                }
                             }
                         }
                     }
@@ -449,6 +498,9 @@ fun HomeScreen(
                             entry = entry,
                             selected = entry.id == activeSelectedId,
                             onClick = { selectServer(entry) },
+                            onEditWdtt = if (entry is ServerEntry.Wdtt) {
+                                { editingWdtt = entry.server }
+                            } else null,
                         )
                     }
                 }
@@ -461,6 +513,9 @@ fun HomeScreen(
                             entry = entry,
                             selected = entry.id == activeSelectedId,
                             onClick = { selectServer(entry) },
+                            onEditWdtt = if (entry is ServerEntry.Wdtt) {
+                                { editingWdtt = entry.server }
+                            } else null,
                         )
                     }
                 }
@@ -495,19 +550,93 @@ fun HomeScreen(
                     contentColor = Color.White,
                 ),
             ) {
-                Icon(
-                    imageVector = Icons.Outlined.PowerSettingsNew,
-                    contentDescription = null,
-                    modifier = Modifier.size(20.dp),
-                )
+                if (engineState is EngineState.Connecting) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = Color.White,
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Outlined.PowerSettingsNew,
+                        contentDescription = null,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    text = if (isOn) "Отключить" else "Подключить",
+                    text = when (engineState) {
+                        is EngineState.Connecting -> "Отменить подключение"
+                        EngineState.Connected -> "Отключить"
+                        else -> "Подключить"
+                    },
                     fontSize = 16.sp,
                     fontWeight = FontWeight.SemiBold,
                 )
             }
         }
+    }
+
+    editingWdtt?.let { target ->
+        var editName by remember(target.id) { mutableStateOf(target.name) }
+        var editHash by remember(target.id) {
+            mutableStateOf(
+                target.vkHashes.ifBlank {
+                    val peerHost = target.peer.substringBefore(':').trim()
+                    managedServers.firstOrNull {
+                        it.clientServerId == target.id || it.host.trim().equals(peerHost, ignoreCase = true)
+                    }?.vkHashes.orEmpty()
+                },
+            )
+        }
+        AlertDialog(
+            onDismissRequest = { editingWdtt = null },
+            title = { Text("Настройки сервера WDTT") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = editName,
+                        onValueChange = { editName = it },
+                        label = { Text("Название") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = editHash,
+                        onValueChange = { editHash = it },
+                        label = { Text("VK-ссылка или хеш звонка") },
+                        placeholder = { Text("https://vk.com/call/join/...") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val normalized = normalizeVkHashes(editHash)
+                        val updated = target.copy(
+                            name = editName.trim().ifBlank { target.name },
+                            vkHashes = normalized,
+                        )
+                        editingWdtt = null
+                        scope.launch {
+                            registry.updateWdttServer(updated)
+                            val peerHost = target.peer.substringBefore(':').trim()
+                            managedServers.firstOrNull {
+                                it.clientServerId == target.id || it.host.trim().equals(peerHost, ignoreCase = true)
+                            }?.let { m ->
+                                managedStore.upsert(m.copy(name = updated.name, vkHashes = normalized))
+                            }
+                            serverHint = if (normalized.isNotBlank()) "VK-хеш сохранён" else "Сервер обновлён"
+                        }
+                    },
+                ) { Text("Сохранить") }
+            },
+            dismissButton = {
+                TextButton(onClick = { editingWdtt = null }) { Text("Отмена") }
+            },
+        )
     }
 }
 
@@ -551,6 +680,7 @@ private fun CompactServerCard(
     entry: ServerEntry,
     selected: Boolean,
     onClick: () -> Unit,
+    onEditWdtt: (() -> Unit)? = null,
 ) {
     val protocolLabel = when (entry) {
         is ServerEntry.Wdtt -> "WDTT"
@@ -568,9 +698,9 @@ private fun CompactServerCard(
     Surface(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
+            .clip(RoundedCornerShape(14.dp))
             .clickable(onClick = onClick),
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(14.dp),
         color = if (selected) {
             MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
         } else {
@@ -588,7 +718,7 @@ private fun CompactServerCard(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 12.dp),
+                .padding(horizontal = 14.dp, vertical = 11.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(
@@ -609,17 +739,36 @@ private fun CompactServerCard(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                entry.lastError?.let { err ->
+                val subtitle = when {
+                    entry.lastError != null -> entry.lastError
+                    entry is ServerEntry.Wdtt && entry.server.vkHashes.isBlank() -> "Нажмите карандаш, чтобы задать VK-хеш"
+                    entry is ServerEntry.Wdtt -> entry.server.peer.substringBefore(':')
+                    else -> null
+                }
+                subtitle?.let { sub ->
                     Text(
-                        text = err,
+                        text = sub,
                         style = MaterialTheme.typography.bodySmall,
-                        color = TurnplusColors.terminalRed,
+                        color = if (entry.lastError != null) TurnplusColors.terminalRed else MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
-            Spacer(Modifier.width(8.dp))
+            if (onEditWdtt != null) {
+                IconButton(
+                    onClick = onEditWdtt,
+                    modifier = Modifier.size(32.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Edit,
+                        contentDescription = "Изменить VK-хеш",
+                        modifier = Modifier.size(16.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Spacer(Modifier.width(4.dp))
+            }
             Surface(
                 shape = RoundedCornerShape(6.dp),
                 color = MaterialTheme.colorScheme.secondaryContainer,
