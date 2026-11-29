@@ -69,9 +69,9 @@ class AppSettings(context: Context) {
             if (raw?.trim().equals("universal", ignoreCase = true)) AppMode.UNIVERSAL else AppMode.WDTT
 
         fun parseWdttConnectionMode(raw: String?): WdttConnectionMode {
-            val v = raw?.trim()?.lowercase() ?: return WdttConnectionMode.VPN
+            val v = raw?.trim()?.lowercase() ?: return WdttConnectionMode.RAW_TUNNEL
             return WdttConnectionMode.values().firstOrNull { it.cliValue == v }
-                ?: WdttConnectionMode.VPN
+                ?: WdttConnectionMode.RAW_TUNNEL
         }
 
         fun normalizeConnectionMode(raw: String?): String = parseWdttConnectionMode(raw).cliValue
@@ -151,6 +151,7 @@ class AppSettings(context: Context) {
         private val SUBSCRIPTIONS_AUTO_REFRESH_HOURS = intPreferencesKey("subscriptions_auto_refresh_hours")
         private val AUTO_SELECT_BEST = booleanPreferencesKey("auto_select_best")
         private val OPEN_LOGS_ON_CONNECT = booleanPreferencesKey("open_logs_on_connect")
+        private val ONBOARDING_DONE = booleanPreferencesKey("onboarding_done")
     }
 
     private val dataStore = context.applicationContext.turnplusSettingsDataStore
@@ -199,7 +200,7 @@ class AppSettings(context: Context) {
 
     // ═══ Настройки WDTT ═══
 
-    /** Транспорт на устройстве: "vpn" | "rawtun" | "socks". По умолчанию "vpn". */
+    /** Транспорт на устройстве: "rawtun" | "vpn" | "socks". По умолчанию "rawtun" (Raw TUN). */
     fun connectionMode(): Flow<String> = data.map { normalizeConnectionMode(it[CONNECTION_MODE]) }
 
     suspend fun setConnectionMode(value: String) {
@@ -213,8 +214,8 @@ class AppSettings(context: Context) {
         dataStore.edit { prefs -> prefs[OBFS_MODE] = normalizeObfsMode(value) }
     }
 
-    /** Прямой режим без DTLS (порт 56002 на сервере). По умолчанию false. */
-    fun noDtls(): Flow<Boolean> = data.map { it[NO_DTLS] ?: false }
+    /** Быстрый прямой режим без DTLS (порт 56002 на сервере). По умолчанию true. */
+    fun noDtls(): Flow<Boolean> = data.map { it[NO_DTLS] ?: true }
 
     suspend fun setNoDtls(value: Boolean) {
         dataStore.edit { prefs -> prefs[NO_DTLS] = value }
@@ -255,9 +256,9 @@ class AppSettings(context: Context) {
         dataStore.edit { prefs -> prefs[CAPTCHA_MODE] = normalizeCaptchaMode(value) }
     }
 
-    /** Переопределение числа воркеров WDTT: 0 = из профиля сервера, иначе 9..162. */
+    /** Переопределение числа воркеров WDTT: 0 = из профиля сервера, иначе 9..162. По умолчанию 9. */
     fun wdttWorkersOverride(): Flow<Int> = data.map {
-        val raw = it[WDTT_WORKERS_OVERRIDE] ?: 0
+        val raw = it[WDTT_WORKERS_OVERRIDE] ?: 9
         if (raw <= 0) 0 else raw.coerceIn(9, 162)
     }
 
@@ -427,14 +428,20 @@ class AppSettings(context: Context) {
         return WdttOverrideParams(
             connectionMode = parseWdttConnectionMode(prefs[CONNECTION_MODE]),
             obfsMode = normalizeObfsMode(prefs[OBFS_MODE]),
-            noDtls = prefs[NO_DTLS] ?: false,
+            noDtls = prefs[NO_DTLS] ?: true,
             turnTransport = normalizeTurnTransport(prefs[TURN_TRANSPORT]),
             turnHosts = prefs[TURN_HOSTS] ?: "",
             goDns = normalizeGoDnsPreset(prefs[GO_DNS_PRESET]),
             vkAnonPath = normalizeVkAnonPath(prefs[VK_ANON_PATH]),
             captchaMode = normalizeCaptchaMode(prefs[CAPTCHA_MODE]),
-            workersOverride = (prefs[WDTT_WORKERS_OVERRIDE] ?: 0).let { if (it <= 0) 0 else it.coerceIn(9, 162) },
+            workersOverride = (prefs[WDTT_WORKERS_OVERRIDE] ?: 9).let { if (it <= 0) 0 else it.coerceIn(9, 162) },
         )
+    }
+
+    fun onboardingDone(): Flow<Boolean> = data.map { it[ONBOARDING_DONE] ?: false }
+
+    suspend fun setOnboardingDone(done: Boolean) {
+        dataStore.edit { prefs -> prefs[ONBOARDING_DONE] = done }
     }
 }
 
@@ -454,6 +461,6 @@ data class WdttOverrideParams(
     val captchaMode: String,
     /** Режим VK-авторизации; настройка зарезервирована, первая версия — anonymous. */
     val vkAuthMode: String = AppSettings.VK_AUTH_MODE_ANONYMOUS,
-    /** Глобальное переопределение числа воркеров (0 = брать из профиля сервера). */
-    val workersOverride: Int = 0,
+    /** Глобальное переопределение числа воркеров (0 = брать из профиля сервера, по умолчанию 9). */
+    val workersOverride: Int = 9,
 )

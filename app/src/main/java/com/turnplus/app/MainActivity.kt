@@ -15,6 +15,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
@@ -32,8 +33,10 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -46,6 +49,7 @@ import com.turnplus.app.ui.deploy.DeployScreen
 import com.turnplus.app.ui.diagnostics.DiagnosticsScreen
 import com.turnplus.app.ui.home.HomeScreen
 import com.turnplus.app.ui.logs.LogsScreen
+import com.turnplus.app.ui.onboarding.OnboardingScreen
 import com.turnplus.app.ui.settings.SettingsScreen
 import com.turnplus.app.ui.subscriptions.SubscriptionsScreen
 import com.turnplus.app.ui.theme.TurnplusTheme
@@ -93,6 +97,9 @@ private enum class OverlayScreen {
 fun AppScaffold(activity: ComponentActivity) {
     val context: Context = activity
     val scope = rememberCoroutineScope()
+    val appSettings = remember(context) { AppSettings(context) }
+    val onboardingDone by remember(appSettings) { appSettings.onboardingDone() }
+        .collectAsState(initial = null)
 
     var pendingConnect by rememberSaveable { mutableStateOf(false) }
     var pendingOpenLogs by rememberSaveable { mutableStateOf(false) }
@@ -156,14 +163,36 @@ fun AppScaffold(activity: ComponentActivity) {
         }
     }
 
-    LaunchedEffect(Unit) {
-        if (autoConnectDone) return@LaunchedEffect
+    LaunchedEffect(onboardingDone) {
+        if (onboardingDone != true || autoConnectDone) return@LaunchedEffect
         autoConnectDone = true
-        val autoConnect = AppSettings(context).autoConnect().first()
+        val autoConnect = appSettings.autoConnect().first()
         if (!autoConnect) return@LaunchedEffect
         if (ConnectionManager.uiState.value.engineState is EngineState.Connected) return@LaunchedEffect
         delay(1000)
         connectWithPermissionFlow(fromUser = false)
+    }
+
+    when (onboardingDone) {
+        null -> {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(MaterialTheme.colorScheme.background),
+            )
+            return
+        }
+
+        false -> {
+            OnboardingScreen(
+                onFinish = {
+                    scope.launch { appSettings.setOnboardingDone(true) }
+                },
+            )
+            return
+        }
+
+        true -> Unit
     }
 
     when (activeOverlay) {
