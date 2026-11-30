@@ -107,6 +107,7 @@ import com.turnplus.app.vk.VkPoolState
 import com.turnplus.core.model.AppMode
 import com.turnplus.core.model.formatServerTitle
 import com.turnplus.core.model.hasLeadingFlagEmoji
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -208,7 +209,7 @@ fun DeployScreen(
                 val goBack = {
                     subView = if (editingServer != null) DeploySubView.EDITOR else DeploySubView.LIST
                 }
-                if (srv.agentPort > 0) {
+                if (isAgentAdminReady(srv)) {
                     // Сервер 0.3.0+: панель управления через HTTPS-агент (службы/Reality/доступы).
                     ServerAdminAgentView(
                         context = context,
@@ -217,6 +218,8 @@ fun DeployScreen(
                         onBack = goBack,
                     )
                 } else {
+                    // Агент отсутствует или неполный (нет токена/пина) — мёртвую агентскую панель
+                    // не открываем, показываем legacy-экран движка (Admin API).
                     ServerAdminView(
                         context = context,
                         server = srv,
@@ -445,13 +448,7 @@ private fun DeployEditorView(
     var rawPort by remember(initialServer.id) { mutableStateOf(initialServer.rawPort.toString()) }
     var adminPort by remember(initialServer.id) { mutableStateOf(initialServer.adminPort.toString()) }
     var binarySource by remember(initialServer.id) {
-        mutableStateOf(
-            if (!hasBundled && initialServer.binarySource == BinarySourceMode.BUNDLED_ASSET) {
-                BinarySourceMode.RELEASE_URL
-            } else {
-                initialServer.binarySource
-            },
-        )
+        mutableStateOf(initialBinarySource(initialServer, hasBundled))
     }
     var binaryUrl by remember(initialServer.id) { mutableStateOf(initialServer.binaryUrl) }
     var uploadViaPhone by remember(initialServer.id) { mutableStateOf(initialServer.uploadViaPhone) }
@@ -519,7 +516,7 @@ private fun DeployEditorView(
         deployMode = deployMode,
     )
 
-    suspend fun saveAndSync(): ManagedVpsServer {
+    suspend fun saveAndSync(): Result<ManagedVpsServer> = runCatching {
         var model = store.upsert(buildCurrentModel())
         if (model.host.isNotBlank() && model.ownerPassword.isNotBlank()) {
             val clientId = SshDeployer.syncToClientRegistry(context, model)
@@ -529,7 +526,10 @@ private fun DeployEditorView(
         }
         server = model
         onSaved(model)
-        return model
+        model
+    }.onFailure { err ->
+        // Отмена корутины — не ошибка сохранения: не глотаем и не показываем snackbar.
+        if (err is CancellationException) throw err
     }
 
     fun startDeploy(overrideHashes: String? = null) {
@@ -546,7 +546,15 @@ private fun DeployEditorView(
                 server = updated
                 ownerPassword = updated.ownerPassword
                 onSaved(updated)
-                snackbar.showSnackbar("Сервер установлен и добавлен в клиент")
+                // В REALITY-режиме WDTT-сервер в клиент не добавляется (нет движка на VPS):
+                // доступ выдаётся VLESS-ссылкой из панели агента — иначе текст вводит в заблуждение.
+                snackbar.showSnackbar(
+                    if (updated.deployMode == DeployMode.REALITY) {
+                        "Сервер установлен. Подключение — через VLESS-ссылку на вкладке «Доступы»"
+                    } else {
+                        "Сервер установлен и добавлен в клиент"
+                    },
+                )
             }.onFailure { err ->
                 snackbar.showSnackbar(err.message ?: "Ошибка деплоя")
             }
@@ -628,7 +636,10 @@ private fun DeployEditorView(
                         onClick = {
                             scope.launch {
                                 saveAndSync()
-                                snackbar.showSnackbar("Сохранено и синхронизировано с клиентом")
+                                    .onSuccess { snackbar.showSnackbar("Сохранено и синхронизировано с клиентом") }
+                                    .onFailure { err ->
+                                        snackbar.showSnackbar(err.message ?: "Не удалось сохранить сервер")
+                                    }
                             }
                         },
                     ) { Text("Сохранить") }
@@ -1220,7 +1231,19 @@ private fun DeployEditorView(
                                 return@launch
                             }
                             saveAndSync()
-                            snackbar.showSnackbar("Сервер обновлён в клиенте")
+                                .onSuccess {
+                                    // REALITY-режим не создаёт WDTT-сервер в клиенте (см. syncToClientRegistry).
+                                    snackbar.showSnackbar(
+                                        if (model.deployMode == DeployMode.REALITY) {
+                                            "Сервер сохранён. В режиме Reality подключение — через VLESS-ссылку в «Доступах»"
+                                        } else {
+                                            "Сервер обновлён в клиенте"
+                                        },
+                                    )
+                                }
+                                .onFailure { err ->
+                                    snackbar.showSnackbar(err.message ?: "Не удалось сохранить сервер")
+                                }
                         }
                     },
                     enabled = !deployState.isRunning,
@@ -1507,8 +1530,14 @@ private fun ServerAdminView(
                             )
                             val expText = if (item.expiresAt > 0L) dateFmt.format(Date(item.expiresAt * 1000)) else "бессрочно"
                             val stateLabel = if (item.isDeactivated) "Отключён" else "Активен"
+                            // Сервер отдаёт EffectiveMaxDevices: отрицательное значение = безлимит.
+                            val devicesLabel = if (item.maxDevices < 0) {
+                                "${item.deviceIds.size} (безлимит)"
+                            } else {
+                                "${item.deviceIds.size}/${item.maxDevices}"
+                            }
                             Text(
-                                text = "$stateLabel · до $expText · устр. ${item.deviceIds.size}/${item.maxDevices} (онлайн ${item.activeDevices})",
+                                text = "$stateLabel · до $expText · устр. $devicesLabel (онлайн ${item.activeDevices})",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = if (item.isDeactivated) TurnplusColors.terminalRed else MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -1585,7 +1614,10 @@ private fun ServerAdminView(
     if (showCreateDialog) {
         var label by remember { mutableStateOf("") }
         var days by remember { mutableStateOf("30") }
-        var maxDevices by remember { mutableStateOf("1") }
+        // Безлимит — вариант по умолчанию: сервер трактует max_devices = -1 как безлимит
+        // (turnplus-server/internal/store.EffectiveMaxDevices), а 0 — как legacy «1 устройство».
+        var unlimitedDevices by remember { mutableStateOf(true) }
+        var maxDevices by remember { mutableStateOf("") }
         var vkHash by remember { mutableStateOf(server.vkHashes) }
         AlertDialog(
             onDismissRequest = { showCreateDialog = false },
@@ -1599,22 +1631,43 @@ private fun ServerAdminView(
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedTextField(
-                            value = days,
-                            onValueChange = { days = it.filter(Char::isDigit) },
-                            label = { Text("Дней") },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            singleLine = true,
-                            modifier = Modifier.weight(1f),
+                    OutlinedTextField(
+                        value = days,
+                        onValueChange = { days = it.filter(Char::isDigit) },
+                        label = { Text("Дней") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Text(
+                        text = "Лимит устройств",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        FilterChip(
+                            selected = unlimitedDevices,
+                            onClick = { unlimitedDevices = true },
+                            label = { Text("Безлимит") },
                         )
+                        FilterChip(
+                            selected = !unlimitedDevices,
+                            onClick = { unlimitedDevices = false },
+                            label = { Text("Свой лимит") },
+                        )
+                    }
+                    if (!unlimitedDevices) {
                         OutlinedTextField(
                             value = maxDevices,
                             onValueChange = { maxDevices = it.filter(Char::isDigit) },
-                            label = { Text("Устройств") },
+                            label = { Text("Устройств (0 — безлимит)") },
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                             singleLine = true,
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier.fillMaxWidth(),
                         )
                     }
                     OutlinedTextField(
@@ -1630,13 +1683,19 @@ private fun ServerAdminView(
                 TextButton(
                     onClick = {
                         showCreateDialog = false
+                        // 0 / пусто / «Свой лимит» без числа → безлимит (-1); иначе — положительный лимит без потолка.
+                        val devices = if (unlimitedDevices) {
+                            -1
+                        } else {
+                            maxDevices.toIntOrNull()?.takeIf { it > 0 } ?: -1
+                        }
                         scope.launch {
                             ServerAdminClient.createPassword(
                                 server = server,
                                 label = label,
                                 vkHash = vkHash,
                                 days = days.toIntOrNull()?.coerceIn(1, 3650) ?: 30,
-                                maxDevices = maxDevices.toIntOrNull()?.coerceIn(1, 50) ?: 1,
+                                maxDevices = devices,
                             ).onSuccess { created ->
                                 if (created.configUri.isNotBlank()) {
                                     clipboard.setText(AnnotatedString(created.configUri))
@@ -1693,10 +1752,6 @@ private fun resolveDisplayName(context: Context, uri: Uri): String {
     }
     return uri.lastPathSegment ?: "file"
 }
-
-/** Доступен ли экран администрирования: старый Admin API (pin+token) или HTTPS-агент (agentPort). */
-private fun hasAdminAccess(server: ManagedVpsServer): Boolean =
-    server.agentPort > 0 || (server.adminCertPin.isNotBlank() && server.adminApiToken.isNotBlank())
 
 /** Короткое название пресета установки для сводок в редакторе. */
 private fun deployModeTitle(mode: DeployMode): String = when (mode) {

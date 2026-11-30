@@ -88,6 +88,7 @@ import com.turnplus.core.model.ServerEntry
 import com.turnplus.core.model.WdttServer
 import com.turnplus.core.model.formatServerTitle
 import com.turnplus.core.model.hasLeadingFlagEmoji
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -770,14 +771,21 @@ fun HomeScreen(
                         )
                         editingWdtt = null
                         scope.launch {
-                            registry.updateWdttServer(updated)
-                            val peerHost = target.peer.substringBefore(':').trim()
-                            managedServers.firstOrNull {
-                                it.clientServerId == target.id || it.host.trim().equals(peerHost, ignoreCase = true)
-                            }?.let { m ->
-                                managedStore.upsert(m.copy(name = updated.name, vkHashes = normalized))
+                            runCatching {
+                                registry.updateWdttServer(updated)
+                                val peerHost = target.peer.substringBefore(':').trim()
+                                managedServers.firstOrNull {
+                                    it.clientServerId == target.id || it.host.trim().equals(peerHost, ignoreCase = true)
+                                }?.let { m ->
+                                    managedStore.upsert(m.copy(name = updated.name, vkHashes = normalized))
+                                }
+                            }.onSuccess {
+                                serverHint = if (normalized.isNotBlank()) "Настройки сохранены ($editWorkers потоков)" else "Сервер обновлён"
+                            }.onFailure { err ->
+                                // Отмена корутины — не ошибка сохранения: не глотаем.
+                                if (err is CancellationException) throw err
+                                serverHint = "Не удалось сохранить настройки: ${err.message ?: "ошибка"}"
                             }
-                            serverHint = if (normalized.isNotBlank()) "Настройки сохранены ($editWorkers потоков)" else "Сервер обновлён"
                         }
                     },
                 ) { Text("Сохранить") }
