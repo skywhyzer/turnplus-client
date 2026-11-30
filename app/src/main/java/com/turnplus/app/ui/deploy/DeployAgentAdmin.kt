@@ -1,4 +1,4 @@
-// TURNPLUS Client — UI: карточки управления сервером через HTTPS-агент turnplus-agent (сервер 0.3.0+).
+// TURNPLUS Client — UI: карточки управления сервером через HTTPS-агент turnplus-agent (сервер 0.4.0+).
 //
 // Службы (systemd), Reality/SNI, обновления компонентов и единые доступы TURNPLUS + Reality.
 // Все сетевые вызовы делает ServerAdminView (DeployScreen.kt) — здесь только отрисовка и колбэки.
@@ -7,6 +7,7 @@
 package com.turnplus.app.ui.deploy
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -50,6 +51,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
@@ -57,10 +59,13 @@ import androidx.compose.ui.unit.dp
 import com.turnplus.app.deploy.AgentRealityInfo
 import com.turnplus.app.deploy.AgentServiceInfo
 import com.turnplus.app.deploy.AgentServicesInfo
+import com.turnplus.app.deploy.AgentSniCandidate
 import com.turnplus.app.deploy.AgentSniProbe
 import com.turnplus.app.deploy.AgentTaskInfo
 import com.turnplus.app.deploy.AgentUpdatesInfo
 import com.turnplus.app.deploy.DeployMode
+import com.turnplus.app.deploy.SniPhoneProbeResult
+import com.turnplus.app.deploy.SniPhoneVerdict
 import com.turnplus.app.deploy.UnifiedAccessItem
 import com.turnplus.app.ui.theme.TurnplusColors
 import java.text.SimpleDateFormat
@@ -253,19 +258,29 @@ internal fun AgentTaskRow(task: AgentTaskInfo) {
 // REALITY (VLESS)
 // ---------------------------------------------------------------------------------------------
 
+/** Сколько кандидатов SNI показывать списком в карточке. */
+private const val SNI_CANDIDATE_ROWS = 10
+
 /**
  * Карточка «REALITY (VLESS)»: SNI, публичный ключ, Short ID, автоподбор SNI по TLS-пробам,
- * ручное применение SNI и копирование готовой ссылки vless:// из единых доступов.
+ * кликабельные кандидаты из белого списка Cheburcheck (тап — применить через агента),
+ * проверка «не режется ли SNI ТСПУ» с телефона, ручное применение SNI и копирование
+ * готовой ссылки vless:// из единых доступов.
  */
 @Composable
 internal fun AgentRealityCard(
     reality: AgentRealityInfo,
     probes: List<AgentSniProbe>,
+    candidates: List<AgentSniCandidate>,
+    phoneProbe: SniPhoneProbeResult?,
+    phoneProbeBusy: Boolean,
     manualSni: String,
     onManualSniChange: (String) -> Unit,
     busy: Boolean,
     onRotate: () -> Unit,
     onApplySni: () -> Unit,
+    onSelectCandidate: (host: String) -> Unit,
+    onProbeFromPhone: () -> Unit,
     onCopyVless: () -> Unit,
 ) {
     DeployCard("Reality (VLESS)") {
@@ -319,12 +334,48 @@ internal fun AgentRealityCard(
             Text("Подобрать лучший SNI", maxLines = 1)
         }
 
+        OutlinedButton(
+            onClick = onProbeFromPhone,
+            enabled = !busy && !phoneProbeBusy && reality.sni.isNotBlank(),
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(10.dp),
+        ) {
+            if (phoneProbeBusy) {
+                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+            } else {
+                Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+            }
+            Spacer(Modifier.width(6.dp))
+            Text(
+                if (phoneProbeBusy) "Проверяем SNI с телефона…" else "Проверить SNI с телефона",
+                maxLines = 1,
+            )
+        }
+
+        phoneProbe?.let { probe ->
+            val (label, tint) = phoneProbeLabel(probe)
+            Text(
+                text = "С телефона (${probe.networkType}): $label",
+                style = MaterialTheme.typography.bodySmall,
+                fontWeight = FontWeight.Medium,
+                color = tint,
+            )
+            if (probe.bytes > 0 || probe.httpStatus > 0 || probe.error.isNotBlank()) {
+                Text(
+                    text = "получено ${probe.bytes} байт за ${probe.elapsedMs} мс · HTTP ${probe.httpStatus}" +
+                        (probe.error.takeIf { it.isNotBlank() }?.let { " · $it" } ?: ""),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+
         Row(verticalAlignment = Alignment.CenterVertically) {
             OutlinedTextField(
                 value = manualSni,
                 onValueChange = onManualSniChange,
                 label = { Text("SNI вручную") },
-                placeholder = { Text("dl.google.com") },
+                placeholder = { Text("google.com") },
                 singleLine = true,
                 modifier = Modifier.weight(1f),
             )
@@ -338,20 +389,49 @@ internal fun AgentRealityCard(
 
         if (probes.isNotEmpty()) {
             Text(
-                text = "Проверенные SNI:",
+                text = "Пропингованные кандидаты (тап — применить):",
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            probes.sortedBy { if (it.error.isNotBlank()) Int.MAX_VALUE else it.rttMs }
-                .take(3)
-                .forEach { probe ->
-                    Text(
-                        text = formatAgentProbe(probe),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = if (probe.error.isNotBlank()) TurnplusColors.terminalRed
-                        else MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
+            val sorted = probes.sortedBy { if (it.error.isNotBlank()) Int.MAX_VALUE else it.rttMs }
+            sorted.take(SNI_CANDIDATE_ROWS).forEach { probe ->
+                AgentSniCandidateRow(
+                    text = formatAgentProbe(probe),
+                    pool = probe.pool,
+                    selected = probe.error.isBlank() && probe.host.equals(reality.sni, ignoreCase = true),
+                    enabled = !busy,
+                    onClick = { onSelectCandidate(probe.host) },
+                )
+            }
+            if (sorted.size > SNI_CANDIDATE_ROWS) {
+                Text(
+                    text = "… и ещё ${sorted.size - SNI_CANDIDATE_ROWS} ниже по списку",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        } else if (candidates.isNotEmpty()) {
+            Text(
+                text = "Кандидаты SNI из белого списка (тап — применить):",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            candidates.take(SNI_CANDIDATE_ROWS).forEach { candidate ->
+                AgentSniCandidateRow(
+                    text = candidate.host,
+                    pool = candidate.pool,
+                    selected = candidate.host.equals(reality.sni, ignoreCase = true),
+                    enabled = !busy,
+                    onClick = { onSelectCandidate(candidate.host) },
+                )
+            }
+            if (candidates.size > SNI_CANDIDATE_ROWS) {
+                Text(
+                    text = "… и ещё ${candidates.size - SNI_CANDIDATE_ROWS}: полный список — через «Подобрать лучший SNI» или поле выше",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
 
         OutlinedButton(
@@ -365,6 +445,58 @@ internal fun AgentRealityCard(
             Text("Скопировать vless://", maxLines = 1)
         }
     }
+}
+
+/** Строка кандидата SNI: кликабельная, с меткой пула (global/ru) и подсветкой применённого. */
+@Composable
+private fun AgentSniCandidateRow(
+    text: String,
+    pool: String,
+    selected: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(enabled = enabled, onClick = onClick),
+        shape = RoundedCornerShape(10.dp),
+        color = if (selected) MaterialTheme.colorScheme.secondaryContainer
+        else MaterialTheme.colorScheme.surfaceVariant,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = if (selected) "✓ $text" else text,
+                style = MaterialTheme.typography.bodySmall,
+                color = if (selected) MaterialTheme.colorScheme.onSecondaryContainer
+                else MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (pool.isNotBlank()) {
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = pool,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+}
+
+/** Человекочитаемый вердикт телефонного зонда SNI + цвет. */
+private fun phoneProbeLabel(probe: SniPhoneProbeResult): Pair<String, Color> = when (probe.verdict) {
+    SniPhoneVerdict.PASS -> "ок — прямое соединение не режется" to TurnplusColors.terminalGreen
+    SniPhoneVerdict.THROTTLED -> "РЕЖЕТСЯ ТСПУ (обрыв после ${probe.bytes} байт)" to TurnplusColors.terminalRed
+    SniPhoneVerdict.INCONCLUSIVE_SMALL -> "малый ответ — ни доказал, ни опроверг" to TurnplusColors.terminalBlue
+    SniPhoneVerdict.UNREACHABLE -> "недоступен: TLS/HTTP не поднялся" to TurnplusColors.terminalRed
+    SniPhoneVerdict.NO_NETWORK -> "нет сети либо глушится весь канал" to TurnplusColors.terminalBlue
 }
 
 // ---------------------------------------------------------------------------------------------

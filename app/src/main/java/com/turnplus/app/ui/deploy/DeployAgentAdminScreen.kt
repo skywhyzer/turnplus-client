@@ -1,4 +1,4 @@
-// TURNPLUS Client — UI: экран администрирования «агентского» VPS (turnplus-agent, сервер 0.3.0+).
+// TURNPLUS Client — UI: экран администрирования «агентского» VPS (turnplus-agent, сервер 0.4.0+).
 //
 // Показывается вместо старого ServerAdminView, когда у сервера есть agentPort: службы,
 // Reality/SNI, обновления и единые доступы TURNPLUS + Reality. Старые серверы (agentPort == 0)
@@ -52,6 +52,9 @@ import com.turnplus.app.deploy.ManagedServersStore
 import com.turnplus.app.deploy.ManagedVpsServer
 import com.turnplus.app.deploy.ServerAdminClient
 import com.turnplus.app.deploy.ServerEngineInfo
+import com.turnplus.app.deploy.SniPhoneProbe
+import com.turnplus.app.deploy.SniPhoneProbeResult
+import com.turnplus.app.deploy.SniPhoneVerdict
 import com.turnplus.app.deploy.UnifiedAccessItem
 import com.turnplus.app.servers.ServerRegistry
 import com.turnplus.app.settings.AppSettings
@@ -95,6 +98,8 @@ internal fun ServerAdminAgentView(
     var accesses by remember { mutableStateOf<List<UnifiedAccessItem>>(emptyList()) }
     var lastProbes by remember { mutableStateOf<List<AgentSniProbe>>(emptyList()) }
     var manualSni by remember { mutableStateOf("") }
+    var phoneProbe by remember { mutableStateOf<SniPhoneProbeResult?>(null) }
+    var phoneProbeBusy by remember { mutableStateOf(false) }
     var showCreateDialog by remember { mutableStateOf(false) }
     var createdAccess by remember { mutableStateOf<UnifiedAccessItem?>(null) }
 
@@ -170,6 +175,33 @@ internal fun ServerAdminAgentView(
         }
     }
 
+    /**
+     * Проверяет SNI прямым зондом с телефона (по физической сети, не через туннель):
+     * не режется ли соединение к выбранному домену отсечкой ТСПУ (16–20 КБ).
+     */
+    fun probeSniFromPhone(sni: String) {
+        if (phoneProbeBusy || sni.isBlank()) return
+        phoneProbeBusy = true
+        scope.launch {
+            try {
+                val result = SniPhoneProbe.probe(appContext, sni)
+                phoneProbe = result
+                val verdict = when (result.verdict) {
+                    SniPhoneVerdict.PASS -> "SNI $sni с телефона: ок, отсечки нет"
+                    SniPhoneVerdict.THROTTLED -> "SNI $sni РЕЖЕТСЯ ТСПУ: обрыв после ${result.bytes} байт"
+                    SniPhoneVerdict.INCONCLUSIVE_SMALL -> "SNI $sni: ответ мал — проверьте повторно"
+                    SniPhoneVerdict.UNREACHABLE -> "SNI $sni недоступен с телефона"
+                    SniPhoneVerdict.NO_NETWORK -> "Проверка невозможна: нет сети или канал глушится целиком"
+                }
+                snackbar.showSnackbar(verdict)
+            } catch (e: Exception) {
+                snackbar.showSnackbar("Проверка SNI с телефона: ${e.message ?: "ошибка"}")
+            } finally {
+                phoneProbeBusy = false
+            }
+        }
+    }
+
     fun rotateSni(manual: String?) {
         if (agentLoading) return
         agentLoading = true
@@ -178,7 +210,9 @@ internal fun ServerAdminAgentView(
                 val ctx = callCtx()
                 ServerAdminClient.agentRotateSni(server, ctx, manual)
                     .onSuccess { result ->
-                        lastProbes = result.probed
+                        // Ручное применение не стирает список проб (сервер присылает
+                        // probed только для авто-подбора).
+                        if (result.probed.isNotEmpty()) lastProbes = result.probed
                         if (result.sni.isNotBlank()) manualSni = result.sni
                         snackbar.showSnackbar(
                             if (manual.isNullOrBlank()) {
@@ -188,6 +222,8 @@ internal fun ServerAdminAgentView(
                             },
                         )
                         loadAgentData(showErrors = false)
+                        // Авто-проверка применённого SNI с телефона (выбранный режим).
+                        if (result.sni.isNotBlank()) probeSniFromPhone(result.sni)
                     }
                     .onFailure { snackbar.showSnackbar(it.message ?: "Не удалось обновить SNI") }
             } finally {
@@ -405,11 +441,16 @@ internal fun ServerAdminAgentView(
                 AgentRealityCard(
                     reality = realityInfo,
                     probes = lastProbes,
+                    candidates = realityInfo.candidates,
+                    phoneProbe = phoneProbe,
+                    phoneProbeBusy = phoneProbeBusy,
                     manualSni = manualSni,
                     onManualSniChange = { manualSni = it },
                     busy = agentLoading,
                     onRotate = { rotateSni(null) },
                     onApplySni = { rotateSni(manualSni.trim()) },
+                    onSelectCandidate = { host -> rotateSni(host) },
+                    onProbeFromPhone = { probeSniFromPhone(realityInfo.sni) },
                     onCopyVless = {
                         val uri = accesses.firstOrNull { it.vlessUri.isNotBlank() }?.vlessUri.orEmpty()
                         if (uri.isBlank()) {
