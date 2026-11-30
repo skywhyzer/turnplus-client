@@ -7,6 +7,7 @@ import android.content.Context
 import android.os.Build
 import android.provider.Settings
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.intPreferencesKey
@@ -14,11 +15,17 @@ import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.turnplus.app.logging.AppLogger
+import com.turnplus.app.servers.GeoIpResolver
+import com.turnplus.core.model.ServerEntry
+import com.turnplus.core.model.countryCodeToDisplayName
 import com.turnplus.core.subscription.ParsedSubscription
 import com.turnplus.core.subscription.Subscription
 import com.turnplus.core.subscription.SubscriptionParseException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -70,7 +77,10 @@ class SubscriptionRepository(context: Context) {
         private fun lastSyncAtKey(id: String) = longPreferencesKey("sub_last_sync_at_$id")
         private fun lastSyncErrorKey(id: String) = stringPreferencesKey("sub_last_sync_error_$id")
         private fun kindKey(id: String) = stringPreferencesKey("sub_kind_$id")
+        private fun autoNamedKey(id: String) = booleanPreferencesKey("sub_auto_named_$id")
 
+        private const val DEFAULT_FALLBACK_NAME = "Подписка"
+        private const val MAX_GEO_RESOLVE_HOSTS = 6
         private const val USER_AGENT = "TURNPLUS-Subscription/1.0"
         private const val FALLBACK_UNIVERSAL_UA = "v2rayNG/1.9.16"
         private const val HTTP_TIMEOUT_SECONDS = 20L
@@ -122,33 +132,65 @@ class SubscriptionRepository(context: Context) {
     }
 
     /**
-     * Добавляет подписку и сразу выполняет первичный импорт
-     * (скачивание + разбор + событие слушателям).
-     * Ошибка первичного импорта НЕ отменяет добавление: она записывается
-     * в lastSyncError, а serverCount появится после первого успешного обновления.
+     * Добавляет подписку (http/https URL для TURNPLUS / VLESS / Hysteria2) или прямой доступ
+     * (`wdtt://`, `qwdtt://`, `vless://`, `hysteria2://`, список ссылок, base64, JSON)
+     * и сразу выполняет первичный импорт.
+     * Если [name] пустое, пытается автоматически назвать запись по стране сервера (через GeoIP).
+     * Для удалённых URL ошибка скачивания НЕ отменяет добавление: она записывается в lastSyncError.
      */
     suspend fun addSubscription(name: String, url: String): Subscription {
-        val trimmedName = name.trim().ifEmpty { "Подписка" }
-        val trimmedUrl = url.trim()
-        if (trimmedUrl.isEmpty()) {
-            throw SubscriptionParseException("Укажите адрес подписки (URL)")
+        val userProvidedName = name.trim()
+        val trimmedInput = url.trim()
+        if (trimmedInput.isEmpty()) {
+            throw SubscriptionParseException("Вставьте ссылку подписки или ключ доступа")
         }
-        if (!trimmedUrl.startsWith("http://", ignoreCase = true) &&
-            !trimmedUrl.startsWith("https://", ignoreCase = true)
-        ) {
-            throw SubscriptionParseException("Адрес подписки должен начинаться с http:// или https://")
+        val isRemoteUrl = isRemoteSubscriptionUrl(trimmedInput)
+        val initialName = userProvidedName.ifEmpty { DEFAULT_FALLBACK_NAME }
+
+        if (!isRemoteUrl) {
+            val detected = withContext(Dispatchers.IO) {
+                detectAndParseDetailed(trimmedInput, trimmedInput)
+            }
+            val enriched = enrichSubscriptionWithGeo(
+                parsed = detected.parsed,
+                userProvidedName = userProvidedName,
+                isSingleDirectImport = detected.parsed.servers.size == 1,
+            )
+            val resolvedName = if (userProvidedName.isNotEmpty()) {
+                userProvidedName
+            } else {
+                resolveAutoSubscriptionName(enriched)
+            }
+            val id = UUID.randomUUID().toString()
+            dataStore.edit { prefs ->
+                val ids = readIds(prefs).toMutableList()
+                if (!ids.contains(id)) ids.add(id)
+                prefs[idsKey()] = ids.joinToString(",")
+                prefs[nameKey(id)] = resolvedName.ifEmpty { DEFAULT_FALLBACK_NAME }
+                prefs[urlKey(id)] = trimmedInput
+                prefs[serverCountKey(id)] = enriched.servers.size
+                prefs[lastSyncAtKey(id)] = System.currentTimeMillis()
+                prefs[lastSyncErrorKey(id)] = ""
+                prefs[kindKey(id)] = detected.formatKey
+                prefs[autoNamedKey(id)] = userProvidedName.isEmpty() && resolvedName.isEmpty()
+            }
+            notifyUpdated(id, enriched)
+            return getSubscriptionOnce(id)
+                ?: Subscription(id = id, name = resolvedName.ifEmpty { DEFAULT_FALLBACK_NAME }, url = trimmedInput)
         }
+
         val id = UUID.randomUUID().toString()
         dataStore.edit { prefs ->
             val ids = readIds(prefs).toMutableList()
             if (!ids.contains(id)) ids.add(id)
             prefs[idsKey()] = ids.joinToString(",")
-            prefs[nameKey(id)] = trimmedName
-            prefs[urlKey(id)] = trimmedUrl
+            prefs[nameKey(id)] = initialName
+            prefs[urlKey(id)] = trimmedInput
             prefs[serverCountKey(id)] = 0
             prefs[lastSyncAtKey(id)] = 0L
             prefs[lastSyncErrorKey(id)] = ""
             prefs[kindKey(id)] = ""
+            prefs[autoNamedKey(id)] = userProvidedName.isEmpty()
         }
         try {
             refreshSubscription(id)
@@ -157,7 +199,7 @@ class SubscriptionRepository(context: Context) {
         } catch (_: Exception) {
             // Ошибка первичного импорта уже записана в lastSyncError.
         }
-        return getSubscriptionOnce(id) ?: Subscription(id = id, name = trimmedName, url = trimmedUrl)
+        return getSubscriptionOnce(id) ?: Subscription(id = id, name = initialName, url = trimmedInput)
     }
 
     /** Переименовывает подписку. */
@@ -167,6 +209,7 @@ class SubscriptionRepository(context: Context) {
         dataStore.edit { prefs ->
             if (id in readIds(prefs)) {
                 prefs[nameKey(id)] = trimmed
+                prefs.remove(autoNamedKey(id))
             }
         }
     }
@@ -183,6 +226,7 @@ class SubscriptionRepository(context: Context) {
             prefs.remove(lastSyncAtKey(id))
             prefs.remove(lastSyncErrorKey(id))
             prefs.remove(kindKey(id))
+            prefs.remove(autoNamedKey(id))
         }
         for (listener in sharedListeners) {
             try {
@@ -195,25 +239,33 @@ class SubscriptionRepository(context: Context) {
     }
 
     /**
-     * Обновляет одну подписку: скачивание → разбор → сохранение счётчика/времени
-     * → событие слушателям. При ошибке serverCount/lastSyncAt НЕ меняются
-     * (последняя рабочая конфигурация серверов остаётся у слушателя),
-     * текст ошибки пишется в lastSyncError, а исключение пробрасывается наверх.
+     * Обновляет одну подписку: скачивание (или локальный переразбор для прямых ссылок)
+     * → обогащение GeoIP → сохранение счётчика/времени → событие слушателям.
      */
     suspend fun refreshSubscription(id: String): ParsedSubscription {
         val subscription = getSubscriptionOnce(id)
             ?: throw SubscriptionParseException("Подписка не найдена")
         try {
             val detected = fetchAndDetect(subscription)
-            val parsed = detected.parsed
+            val isAutoNamed = dataStore.data.first()[autoNamedKey(id)] == true
+            val enriched = enrichSubscriptionWithGeo(
+                parsed = detected.parsed,
+                userProvidedName = if (isAutoNamed) "" else subscription.name,
+                isSingleDirectImport = !isRemoteSubscriptionUrl(subscription.url) && detected.parsed.servers.size == 1,
+            )
+            val autoResolvedName = if (isAutoNamed) resolveAutoSubscriptionName(enriched) else ""
             dataStore.edit { prefs ->
-                prefs[serverCountKey(id)] = parsed.servers.size
+                prefs[serverCountKey(id)] = enriched.servers.size
                 prefs[lastSyncAtKey(id)] = System.currentTimeMillis()
                 prefs[lastSyncErrorKey(id)] = ""
                 prefs[kindKey(id)] = detected.formatKey
+                if (prefs[autoNamedKey(id)] == true && autoResolvedName.isNotEmpty()) {
+                    prefs[nameKey(id)] = autoResolvedName
+                    prefs.remove(autoNamedKey(id))
+                }
             }
-            notifyUpdated(id, parsed)
-            return parsed
+            notifyUpdated(id, enriched)
+            return enriched
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -238,14 +290,15 @@ class SubscriptionRepository(context: Context) {
         fetchAndDetect(subscription).parsed
 
     /**
-     * Обновляет все подписки, чей lastSyncAt старше [intervalMs]
-     * (или никогда не обновлявшиеся). Подписки с пустым URL пропускаются.
-     * Ошибки одиночных обновлений не прерывают цикл: текст каждой уже записан
-     * в её lastSyncError.
+     * Обновляет все удалённые http(s)-подписки, чей lastSyncAt старше [intervalMs]
+     * (или никогда не обновлявшиеся). Локальные прямые ключи пропускаются.
      */
     suspend fun autoRefreshIfDue(now: Long, intervalMs: Long) {
         val dueIds = subscriptions().first()
-            .filter { it.url.isNotBlank() && (it.lastSyncAt == 0L || now - it.lastSyncAt >= intervalMs) }
+            .filter {
+                isRemoteSubscriptionUrl(it.url) &&
+                    (it.lastSyncAt == 0L || now - it.lastSyncAt >= intervalMs)
+            }
             .map { it.id }
         for (id in dueIds) {
             try {
@@ -262,17 +315,15 @@ class SubscriptionRepository(context: Context) {
     // Внутреннее
     // -----------------------------------------------------------------------
 
-    /** Скачивание + авто-детект формата; всё в IO-диспетчере. */
+    /** Скачивание (или локальный разбор для wdtt://, qwdtt://, vless:// и т.п.) + авто-детект формата. */
     private suspend fun fetchAndDetect(subscription: Subscription): DetectedSubscription =
         withContext(Dispatchers.IO) {
             val url = subscription.url.trim()
             if (url.isEmpty()) {
                 throw SubscriptionParseException("У подписки нет адреса обновления (URL пуст)")
             }
-            if (!url.startsWith("http://", ignoreCase = true) &&
-                !url.startsWith("https://", ignoreCase = true)
-            ) {
-                throw SubscriptionParseException("Адрес подписки должен начинаться с http:// или https://")
+            if (!isRemoteSubscriptionUrl(url)) {
+                return@withContext detectAndParseDetailed(url, url)
             }
             try {
                 var body = httpGet(url, USER_AGENT)
@@ -402,4 +453,97 @@ class SubscriptionRepository(context: Context) {
 
     private fun readIds(prefs: Preferences): List<String> =
         (prefs[idsKey()] ?: "").split(',').map { it.trim() }.filter { it.isNotEmpty() }
+}
+
+internal fun isRemoteSubscriptionUrl(input: String): Boolean {
+    val trimmed = input.trim()
+    return trimmed.startsWith("http://", ignoreCase = true) ||
+        trimmed.startsWith("https://", ignoreCase = true)
+}
+
+internal fun extractServerHost(entry: ServerEntry): String = when (entry) {
+    is ServerEntry.Wdtt -> GeoIpResolver.extractHost(entry.server.peer)
+    is ServerEntry.Universal -> GeoIpResolver.extractHost(entry.server.host)
+}
+
+internal fun isPlaceholderServerName(entry: ServerEntry): Boolean {
+    val name = entry.displayName.trim()
+    if (name.isEmpty()) return true
+    return name.startsWith("WDTT ") ||
+        name.startsWith("VLESS ") ||
+        name.startsWith("Hysteria2 ")
+}
+
+internal fun formatCountriesTitle(countryCodes: List<String>): String {
+    val names = countryCodes
+        .mapNotNull { code ->
+            val clean = code.trim().uppercase()
+            if (clean.length != 2) null
+            else countryCodeToDisplayName(clean).ifEmpty { clean }
+        }
+        .distinct()
+    return when {
+        names.isEmpty() -> ""
+        names.size == 1 -> names[0]
+        names.size == 2 -> "${names[0]}, ${names[1]}"
+        else -> "${names[0]}, ${names[1]} (+${names.size - 2})"
+    }
+}
+
+internal fun resolveAutoSubscriptionName(parsed: ParsedSubscription): String {
+    val countryTitle = formatCountriesTitle(parsed.servers.map { it.countryCode })
+    if (countryTitle.isNotEmpty()) return countryTitle
+    val metaName = parsed.name.trim()
+    if (metaName.isNotEmpty() && metaName != "Импорт" && metaName != "Подписка") {
+        return metaName
+    }
+    return parsed.servers.firstOrNull()?.displayName?.takeIf { it.isNotBlank() } ?: ""
+}
+
+internal suspend fun enrichSubscriptionWithGeo(
+    parsed: ParsedSubscription,
+    userProvidedName: String = "",
+    isSingleDirectImport: Boolean = false,
+    geoLookup: suspend (String) -> String = { host -> GeoIpResolver.resolveCountryCode(host) },
+): ParsedSubscription = coroutineScope {
+    val hostsToResolve = parsed.servers
+        .filter { it.countryCode.isBlank() }
+        .map { extractServerHost(it).lowercase() }
+        .filter { it.isNotEmpty() }
+        .distinct()
+        .take(6)
+
+    val hostCountries = if (hostsToResolve.isEmpty()) {
+        emptyMap()
+    } else {
+        hostsToResolve.map { host ->
+            async(Dispatchers.IO) { host to runCatching { geoLookup(host) }.getOrDefault("") }
+        }.awaitAll().toMap()
+    }
+
+    val updatedServers = parsed.servers.map { entry ->
+        val host = extractServerHost(entry).lowercase()
+        val resolvedCc = entry.countryCode.ifBlank { hostCountries[host].orEmpty() }.uppercase()
+        val countryDisplay = if (resolvedCc.length == 2) countryCodeToDisplayName(resolvedCc) else ""
+        val nextName = when {
+            isSingleDirectImport && userProvidedName.isNotBlank() -> userProvidedName
+            userProvidedName.isBlank() && isPlaceholderServerName(entry) && countryDisplay.isNotEmpty() -> countryDisplay
+            else -> entry.displayName
+        }
+        when (entry) {
+            is ServerEntry.Wdtt -> ServerEntry.Wdtt(
+                entry.server.copy(
+                    name = nextName,
+                    countryCode = resolvedCc,
+                ),
+            )
+            is ServerEntry.Universal -> ServerEntry.Universal(
+                entry.server.copy(
+                    name = nextName,
+                    countryCode = resolvedCc,
+                ),
+            )
+        }
+    }
+    parsed.copy(servers = updatedServers)
 }

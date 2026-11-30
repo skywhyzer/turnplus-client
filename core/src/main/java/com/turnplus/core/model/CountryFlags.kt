@@ -1,5 +1,7 @@
-// TURNPLUS Client — core: утилиты флагов стран по ISO-3166 alpha-2 коду.
+// TURNPLUS Client — core: утилиты флагов и названий стран по ISO-3166 alpha-2 коду.
 package com.turnplus.core.model
+
+import java.util.Locale
 
 /**
  * Преобразует двухбуквенный код страны (например "DE", "NL", "US") в эмодзи-флаг.
@@ -15,6 +17,24 @@ fun countryCodeToFlagEmoji(countryCode: String): String {
     return buildString {
         append(Character.toChars(base + (a - 'A')))
         append(Character.toChars(base + (b - 'A')))
+    }
+}
+
+/**
+ * Преобразует двухбуквенный ISO-код страны ("DE") в локализованное название страны
+ * (по умолчанию на русском: "Германия", "Нидерланды", ...).
+ * Возвращает пустую строку, если код некорректен или название не определено.
+ */
+fun countryCodeToDisplayName(
+    countryCode: String,
+    displayLocale: Locale = Locale("ru"),
+): String {
+    val clean = countryCode.trim().uppercase()
+    if (clean.length != 2 || clean[0] !in 'A'..'Z' || clean[1] !in 'A'..'Z') return ""
+    val name = Locale("", clean).getDisplayCountry(displayLocale).trim()
+    if (name.isEmpty() || name.equals(clean, ignoreCase = true)) return ""
+    return name.replaceFirstChar {
+        if (it.isLowerCase()) it.titlecase(displayLocale) else it.toString()
     }
 }
 

@@ -60,18 +60,28 @@ object QwdttJsonParser : SubscriptionParser {
                 throw SubscriptionParseException("Некорректный JSON подписки: не удалось разобрать объект")
             }
             val profiles = root.optJSONArray("profiles") ?: root.optJSONArray("servers")
+            if (profiles != null) {
+                collectWdttServers(profiles, servers)
+                requireNonEmpty(servers)
+                return DetectedSubscription(
+                    ParsedSubscription(
+                        name = root.strField("subscriptionName", "groupName")
+                            .ifEmpty { DEFAULT_SUBSCRIPTION_NAME },
+                        description = root.strField("description", "info"),
+                        trafficLimitMb = root.doubleField("trafficLimitMb", "trafficLimit"),
+                        trafficUsedMb = root.doubleField("trafficUsedMb", "trafficMb"),
+                        updatedAt = parseTimestampFlexible(root.strField("updatedAt", "updated")),
+                        servers = servers.toList(),
+                    ),
+                    formatKey,
+                )
+            }
+            val single = parseJsonProfile(trimmed)
                 ?: throw SubscriptionParseException("В JSON-подписке нет списка профилей (profiles/servers)")
-            collectWdttServers(profiles, servers)
-            requireNonEmpty(servers)
             return DetectedSubscription(
                 ParsedSubscription(
-                    name = root.strField("subscriptionName", "groupName")
-                        .ifEmpty { DEFAULT_SUBSCRIPTION_NAME },
-                    description = root.strField("description", "info"),
-                    trafficLimitMb = root.doubleField("trafficLimitMb", "trafficLimit"),
-                    trafficUsedMb = root.doubleField("trafficUsedMb", "trafficMb"),
-                    updatedAt = parseTimestampFlexible(root.strField("updatedAt", "updated")),
-                    servers = servers.toList(),
+                    name = single.displayName.ifEmpty { DEFAULT_SUBSCRIPTION_NAME },
+                    servers = listOf(single),
                 ),
                 formatKey,
             )

@@ -43,6 +43,75 @@ private const val SYNC_TIME_FORMAT = "dd.MM HH:mm"
 private fun shortenUrl(url: String, max: Int = 44): String =
     if (url.length > max) url.take(max) + "…" else url
 
+/** Безопасное превью источника подписки/доступа без показа паролей, UUID и VK-хешей. */
+internal fun formatSubscriptionSourcePreview(rawUrl: String): String {
+    val trimmed = rawUrl.trim()
+    if (trimmed.isEmpty()) return ""
+    val lower = trimmed.lowercase()
+    if (lower.startsWith("http://") || lower.startsWith("https://")) {
+        return shortenUrl(trimmed)
+    }
+    val lines = trimmed.split('\n', '\r').map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith("#") }
+    if (lines.size > 1) return "Локальный список (${lines.size})"
+    val single = lines.firstOrNull().orEmpty()
+    val singleLower = single.lowercase()
+    return when {
+        singleLower.startsWith("wdtt://") -> {
+            val host = single.substring(7).substringBefore(':').trim()
+            if (host.isNotEmpty()) "wdtt://$host • прямой доступ" else "wdtt:// • прямой доступ"
+        }
+        singleLower.startsWith("qwdtt://") || singleLower.startsWith("qwdtt:config") -> {
+            val queryPart = single.substringAfter('?', "")
+            val peer = queryPart.split('&')
+                .firstOrNull { it.startsWith("peer=", ignoreCase = true) }
+                ?.substringAfter('=')
+                ?.trim()
+                .orEmpty()
+            if (peer.isNotEmpty()) "qwdtt://$peer • прямой доступ" else "qwdtt:// • прямой доступ"
+        }
+        singleLower.startsWith("vless://") ||
+            singleLower.startsWith("hysteria2://") ||
+            singleLower.startsWith("hy2://") -> {
+            val scheme = single.substringBefore("://").lowercase()
+            val afterScheme = single.substringAfter("://").substringBefore('?').substringBefore('#')
+            val hostPort = afterScheme.substringAfter('@').substringBefore('/').trim()
+            if (hostPort.isNotEmpty()) "$scheme://$hostPort • прямой доступ" else "$scheme:// • прямой доступ"
+        }
+        else -> "Локальный импорт"
+    }
+}
+
+@Composable
+private fun UnifiedAddAccessFields(
+    url: String,
+    onUrlChange: (String) -> Unit,
+    name: String,
+    onNameChange: (String) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        OutlinedTextField(
+            value = url,
+            onValueChange = onUrlChange,
+            label = { Text("Подписка или ключ доступа") },
+            placeholder = { Text("https://… (TURNPLUS / VLESS), wdtt://… или qwdtt://…") },
+            supportingText = {
+                Text("Поддерживаются: TURNPLUS / VLESS / Hysteria2 (URL, base64, JSON) и прямые ссылки wdtt://, qwdtt://, vless://")
+            },
+            minLines = 1,
+            maxLines = 4,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        OutlinedTextField(
+            value = name,
+            onValueChange = onNameChange,
+            label = { Text("Имя (необязательно)") },
+            placeholder = { Text("Авто — по названию страны") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+    }
+}
+
 @Composable
 fun SubscriptionsScreen(
     context: Context,
@@ -74,7 +143,7 @@ fun SubscriptionsScreen(
     fun submitAdd(onSuccess: () -> Unit = {}) {
         val url = newUrl.trim()
         if (url.isEmpty()) {
-            scope.launch { snackbarHostState.notify("Введите URL подписки") }
+            scope.launch { snackbarHostState.notify("Вставьте ссылку подписки или ключ доступа") }
             return
         }
         scope.launch {
@@ -86,7 +155,7 @@ fun SubscriptionsScreen(
                 onSuccess()
                 snackbarHostState.notify("«${sub.name}»: серверов ${sub.serverCount}")
             } catch (e: Exception) {
-                snackbarHostState.notify(e.message ?: "Не удалось добавить подписку")
+                snackbarHostState.notify(e.message ?: "Не удалось добавить подписку или доступ")
             } finally {
                 adding = false
             }
@@ -206,23 +275,14 @@ fun SubscriptionsScreen(
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         Text(
-                            text = "Добавьте первую подписку",
+                            text = "Добавьте подписку или доступ",
                             style = MaterialTheme.typography.titleMedium,
                         )
-                        OutlinedTextField(
-                            value = newUrl,
-                            onValueChange = { newUrl = it },
-                            label = { Text("URL подписки") },
-                            placeholder = { Text("https://turnplus.xyz/sub/…") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        OutlinedTextField(
-                            value = newName,
-                            onValueChange = { newName = it },
-                            label = { Text("Имя (необязательно)") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
+                        UnifiedAddAccessFields(
+                            url = newUrl,
+                            onUrlChange = { newUrl = it },
+                            name = newName,
+                            onNameChange = { newName = it },
                         )
                         Button(
                             onClick = { submitAdd() },
@@ -269,25 +329,14 @@ fun SubscriptionsScreen(
     if (showAddDialog) {
         AlertDialog(
             onDismissRequest = { if (!adding) showAddDialog = false },
-            title = { Text("Добавить подписку") },
+            title = { Text("Добавить подписку или доступ") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedTextField(
-                        value = newUrl,
-                        onValueChange = { newUrl = it },
-                        label = { Text("URL подписки") },
-                        placeholder = { Text("https://turnplus.xyz/sub/…") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = newName,
-                        onValueChange = { newName = it },
-                        label = { Text("Имя (необязательно)") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
+                UnifiedAddAccessFields(
+                    url = newUrl,
+                    onUrlChange = { newUrl = it },
+                    name = newName,
+                    onNameChange = { newName = it },
+                )
             },
             confirmButton = {
                 TextButton(
@@ -447,7 +496,7 @@ private fun SubscriptionCard(
                     }
                 }
             }
-            val displayUrl = shortenUrl(sub.url)
+            val displayUrl = formatSubscriptionSourcePreview(sub.url)
             if (displayUrl.isNotBlank()) {
                 Text(
                     text = displayUrl,
