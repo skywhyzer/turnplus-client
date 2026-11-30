@@ -121,6 +121,7 @@ func (s *fakeDiagServer) port() int { return s.pc.LocalAddr().(*net.UDPAddr).Por
 func (s *fakeDiagServer) serve() {
 	buf := make([]byte, 4096)
 	plain := make([]byte, 4096)
+	var unwrapNonce [12]byte
 	for {
 		n, from, err := s.pc.ReadFrom(buf)
 		if err != nil {
@@ -130,7 +131,7 @@ func (s *fakeDiagServer) serve() {
 			continue
 		}
 		for _, key := range s.keys {
-			m, err := obfsUnwrapPacket(key, buf[:n], plain)
+			m, err := obfsUnwrapPacket(key, buf[:n], plain, &unwrapNonce)
 			if err != nil {
 				continue
 			}
@@ -153,8 +154,8 @@ func (s *fakeDiagServer) serve() {
 				break
 			}
 			cfg, _ := NewObfsConfig("audio")
-			st, _ := NewObfsState()
-			wrapped, _ := obfsWrapPacket(key, out, cfg, st)
+			st, _ := NewObfsState(key)
+			wrapped, _ := obfsWrapPacket(nil, out, cfg, st)
 			_, _ = s.pc.WriteTo(wrapped, from)
 			break
 		}

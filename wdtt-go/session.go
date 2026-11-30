@@ -51,10 +51,19 @@ type obfsDirectConn struct {
 	cfg        *ObfsConfig
 	writeState *ObfsState
 	replay     replayWindow
+	// readBuf/writeBuf/nonce — переиспользуемые буферы: Read/Write вызываются
+	// по одной горутине на соединение, поэтому hot path не аллоцирует.
+	readBuf  []byte
+	writeBuf []byte
+	nonce    [12]byte
 }
 
 func (c *obfsDirectConn) Read(b []byte) (int, error) {
-	wire := make([]byte, len(b)+80) // RTP-заголовок(12) + AEAD tag + padding
+	wireLen := len(b) + 80 // RTP-заголовок(12) + AEAD tag + padding
+	if cap(c.readBuf) < wireLen {
+		c.readBuf = make([]byte, wireLen)
+	}
+	wire := c.readBuf[:wireLen]
 	for {
 		n, _, err := c.relay.ReadFrom(wire)
 		if err != nil {
@@ -63,7 +72,7 @@ func (c *obfsDirectConn) Read(b []byte) (int, error) {
 		if !obfsIsRTPPacket(wire[:n]) {
 			continue
 		}
-		m, unwrapErr := obfsUnwrapPacket(c.wrapKey, wire[:n], b)
+		m, unwrapErr := obfsUnwrapPacket(c.wrapKey, wire[:n], b, &c.nonce)
 		if unwrapErr != nil {
 			continue
 		}
@@ -75,10 +84,11 @@ func (c *obfsDirectConn) Read(b []byte) (int, error) {
 }
 
 func (c *obfsDirectConn) Write(b []byte) (int, error) {
-	wrapped, err := obfsWrapPacket(c.wrapKey, b, c.cfg, c.writeState)
+	wrapped, err := obfsWrapPacket(c.writeBuf[:0], b, c.cfg, c.writeState)
 	if err != nil {
 		return 0, err
 	}
+	c.writeBuf = wrapped[:0]
 	if _, err := c.relay.WriteTo(wrapped, c.peer); err != nil {
 		return 0, err
 	}
@@ -133,7 +143,8 @@ func RunSession(
 	localPort string,
 	getConfig bool,
 	configCh chan<- string,
-	sessionID int,
+	sessionID, attempt int,
+	health *turnHealth,
 	creds *Credentials,
 	deviceID, password string,
 	stats *Stats,
@@ -145,68 +156,12 @@ func RunSession(
 	var firstWireWrite uint32
 	var firstWireRead uint32
 
-	target, err := selectTurnTarget(tp, creds.TurnURLs, sessionID)
+	target, err := selectTurnTarget(tp, creds.TurnURLs, sessionID, attempt, health)
 	if err != nil {
 		return false, err
 	}
-	turnAddr := target.Addr
 
-	turnConn, turnConnCloser, err := dialTURNConn(ctx, target)
-	if err != nil {
-		return false, err
-	}
-	defer turnConnCloser.Close()
-
-	log.Printf("[СЕССИЯ #%d] TURN %s (%s)", sessionID, strings.ToUpper(target.Transport), turnAddr)
-
-	// RequestedAddressFamily
-	var addrFamily turn.RequestedAddressFamily
-	if peer.IP.To4() != nil {
-		addrFamily = turn.RequestedAddressFamilyIPv4
-	} else {
-		addrFamily = turn.RequestedAddressFamilyIPv6
-	}
-
-	// Pion's default stdnet.NewNet enumerates network interfaces through
-	// NETLINK_ROUTE. Some Huawei/Honor ROMs deny that operation to apps.
-	// The zero-value stdnet.Net provides everything this UDP client uses
-	// without performing the unnecessary interface enumeration.
-	tc, err := turn.NewClient(&turn.ClientConfig{
-		STUNServerAddr:         turnAddr,
-		TURNServerAddr:         turnAddr,
-		Conn:                   turnConn,
-		Net:                    new(stdnet.Net),
-		Username:               creds.User,
-		Password:               creds.Pass,
-		RequestedAddressFamily: addrFamily,
-		LoggerFactory:          &NullLoggerFactory{},
-	})
-	if err != nil {
-		return false, fmt.Errorf("TURN клиент: %w", err)
-	}
-	defer tc.Close()
-
-	if err = tc.Listen(); err != nil {
-		return false, fmt.Errorf("TURN Listen: %w", err)
-	}
-
-	// Глобальный rate-limit на сам момент TURN Allocate (не только на старт
-	// горутины воркера, см. workerDelay в group.go) — не более одной новой
-	// TURN-аллокации за тик по всей группе, независимо от того, сколько
-	// воркеров сейчас готовы её сделать. Без этого стаггеринг старта не
-	// спасает: на нестабильной сети (ретраи/задержки Allocate) несколько
-	// воркеров всё равно накладываются друг на друга и вместе выжигают
-	// VK-квоту (error 486) быстрее, чем должны. Тот же приём использует
-	// free-turn-proxy (internal/proxy/udprelay/loop.go, общий 200ms-тикер).
-	if allocateGate != nil {
-		select {
-		case <-allocateGate:
-		case <-ctx.Done():
-			return false, ctx.Err()
-		}
-	}
-
-	relay, err := tc.Allocate()
+	alloc, target, err := openTURNWithFallback(ctx, target, creds, peer, allocateGate, health)
 	if err != nil {
 		if isAuthError(err) {
 			handleAuthError(creds.CacheStreamID)
@@ -215,9 +170,12 @@ func RunSession(
 		if strings.Contains(errStr, "Quota") || strings.Contains(errStr, "486") {
 			return false, fmt.Errorf("TURN квота: %w", err)
 		}
-		return false, fmt.Errorf("TURN Allocate: %w", err)
+		return false, err
 	}
-	defer relay.Close()
+	defer alloc.close()
+	relay := alloc.relay
+	tc := alloc.client
+	log.Printf("[СЕССИЯ #%d] TURN %s (%s)", sessionID, strings.ToUpper(target.Transport), target.Addr)
 
 	// Reset error count on successful allocation
 	getStreamCache(creds.CacheStreamID).errorCount.Store(0)
@@ -255,7 +213,7 @@ func RunSession(
 		if obfsErr != nil {
 			return false, fmt.Errorf("RTP-obfs config: %w", obfsErr)
 		}
-		obfsWriteState, obfsErr := NewObfsState()
+		obfsWriteState, obfsErr := NewObfsState(tp.WrapKey)
 		if obfsErr != nil {
 			return false, fmt.Errorf("RTP-obfs state: %w", obfsErr)
 		}
@@ -280,7 +238,7 @@ func RunSession(
 			if err != nil {
 				return false, fmt.Errorf("RTP-obfs config: %w", err)
 			}
-			obfsWriteState, err = NewObfsState()
+			obfsWriteState, err = NewObfsState(tp.WrapKey)
 			if err != nil {
 				return false, fmt.Errorf("RTP-obfs state: %w", err)
 			}
@@ -302,6 +260,7 @@ func RunSession(
 			buf := make([]byte, readBufLen)
 			plain := make([]byte, readBufSize)
 			var replay replayWindow
+			var unwrapNonce [12]byte
 			for {
 				n, _, readErr := relay.ReadFrom(buf)
 				if readErr != nil {
@@ -313,7 +272,7 @@ func RunSession(
 						log.Printf("[СЕССИЯ #%d] OBFS unwrap: unexpected packet (n=%d)", sessionID, n)
 						continue
 					}
-					m, wrapErr := obfsUnwrapPacket(tp.WrapKey, payload, plain)
+					m, wrapErr := obfsUnwrapPacket(tp.WrapKey, payload, plain, &unwrapNonce)
 					if wrapErr != nil {
 						log.Printf("[СЕССИЯ #%d] OBFS unwrap: %v (n=%d)", sessionID, wrapErr, n)
 						continue
@@ -337,6 +296,7 @@ func RunSession(
 			defer relayWg.Done()
 			defer sessCancel()
 			b := make([]byte, readBufSize)
+			wrapBuf := make([]byte, readBufSize+160)
 			for {
 				n, _, readErr := pipeA.ReadFrom(b)
 				if readErr != nil {
@@ -345,11 +305,12 @@ func RunSession(
 				out := b[:n]
 				if useWrap {
 					if dtlsObfsCfg != nil && obfsWriteState != nil {
-						wrapped, wrapErr := obfsWrapPacket(tp.WrapKey, out, dtlsObfsCfg, obfsWriteState)
+						wrapped, wrapErr := obfsWrapPacket(wrapBuf[:0], out, dtlsObfsCfg, obfsWriteState)
 						if wrapErr != nil {
 							log.Printf("[СЕССИЯ #%d] OBFS wrap: %v", sessionID, wrapErr)
 							return
 						}
+						wrapBuf = wrapped[:0]
 						out = wrapped
 					}
 				}
@@ -416,6 +377,17 @@ func RunSession(
 	stats.ActiveConnections.Add(1)
 	defer stats.ActiveConnections.Add(-1)
 
+	// Liveness создаётся ДО запроса конфига/AUTH: auth-ретрансмит должен
+	// видеть любой входящий байт (READY, данные, 0xFF-понг) с самого начала.
+	liveness := newSessionLiveness(time.Now())
+
+	// AUTH-ретрансмит: payload хранится, повторная отправка идёт через
+	// единый Writer (PrioCh) и только при полной тишине RX. authRxBaseline —
+	// отметка lastRx сразу после первой отправки AUTH: любой более поздний
+	// RX (READY/данные/понг) останавливает повторы.
+	var authPayload []byte
+	var authRxBaseline int64
+
 	// Запрос конфига
 	if getConfig && configCh != nil && tp.RawMode {
 		ip, dnsCSV, mtu, confErr := RequestRawConfig(activeConn, deviceID, password)
@@ -459,9 +431,11 @@ func RunSession(
 			log.Printf("[ВОРКЕР #%d] Сервер ещё не выдал WireGuard-конфиг, повторим позже", sessionID)
 		}
 	} else {
-		if authErr := SendAuth(activeConn, deviceID, password); authErr != nil {
+		authPayload = BuildAuth(deviceID, password)
+		if _, authErr := activeConn.Write(authPayload); authErr != nil {
 			log.Printf("[ВОРКЕР #%d] Ошибка авторизации: %v", sessionID, authErr)
 		}
+		authRxBaseline = liveness.lastRx.Load()
 	}
 
 	log.Printf("[ВОРКЕР #%d] [READY] Туннель готов к работе ✓", sessionID)
@@ -469,15 +443,18 @@ func RunSession(
 	// Регистрация в диспетчере
 	slot := &WorkerSlot{
 		ID:     sessionID,
-		SendCh: make(chan []byte, workerSendBuf),
-		PrioCh: make(chan []byte, prioBuf),
+		SendCh: make(chan pktBuf, workerSendBuf),
+		PrioCh: make(chan pktBuf, prioBuf),
 	}
 	d.Register(slot)
 	defer d.Unregister(slot)
 
 	// Proxy activeConn ↔ Dispatcher
 	var proxyWg sync.WaitGroup
-	proxyWg.Add(3) // +1 for keepalive goroutine
+	proxyWg.Add(3) // keepalive + writer + reader
+	if authPayload != nil {
+		proxyWg.Add(1) // AUTH-ретрансмит при тишине
+	}
 	sessionErrCh := make(chan error, 1)
 
 	stopConn := context.AfterFunc(sessCtx, func() {
@@ -496,7 +473,6 @@ func RunSession(
 	// конкурирующая за conn с основным Writer'ом ниже) — кладётся в
 	// slot.PrioCh неблокирующе, тем же путём, что и мелкие ACK-пакеты, и
 	// уходит через единственную writer-горутину.
-	liveness := newSessionLiveness(time.Now())
 	go func() {
 		defer proxyWg.Done()
 		t := time.NewTicker(livenessTick)
@@ -526,10 +502,10 @@ func RunSession(
 				}
 				size := keepaliveMinSize + rand.Intn(keepaliveMaxSize)
 				pkt := getPktBuf(size)
-				pkt[0] = keepaliveByte
-				copy(pkt[1:17], didBytes)
+				pkt.buf[0] = keepaliveByte
+				copy(pkt.buf[1:17], didBytes)
 				for i := 17; i < size; i++ {
-					pkt[i] = keepaliveByte
+					pkt.buf[i] = keepaliveByte
 				}
 				select {
 				case slot.PrioCh <- pkt:
@@ -572,7 +548,7 @@ func RunSession(
 			}
 		}()
 		for {
-			var pkt []byte
+			var pkt pktBuf
 			var ok bool
 			select {
 			case pkt, ok = <-slot.PrioCh:
@@ -595,9 +571,9 @@ func RunSession(
 			// диспетчером выше (см. readLoop в dispatcher.go).
 			_ = activeConn.SetWriteDeadline(time.Now().Add(3 * time.Second))
 			if atomic.CompareAndSwapUint32(&firstWireWrite, 0, 1) {
-				log.Printf("[ВОРКЕР #%d] [ДЕБАГ] Отправлен ПЕРВЫЙ пакет в соединение (%d байт)", sessionID, len(pkt))
+				log.Printf("[ВОРКЕР #%d] [ДЕБАГ] Отправлен ПЕРВЫЙ пакет в соединение (%d байт)", sessionID, len(pkt.buf))
 			}
-			_, writeErr := activeConn.Write(pkt)
+			_, writeErr := activeConn.Write(pkt.buf)
 			putPktBuf(pkt)
 			if writeErr != nil {
 				log.Printf("[ВОРКЕР #%d] Ошибка Writer: %v", sessionID, writeErr)
@@ -645,7 +621,7 @@ func RunSession(
 			}
 
 			pkt := getPktBuf(n)
-			copy(pkt, b[:n])
+			copy(pkt.buf, b[:n])
 			select {
 			case d.ReturnCh <- pkt:
 			case <-sessCtx.Done():
@@ -666,6 +642,36 @@ func RunSession(
 			}
 		}
 	}()
+
+	// AUTH-ретрансмит: только при ПОЛНОЙ тишине RX (ни данных, ни 0xFF-понга,
+	// ни READY). Первый же входящий байт немедленно прекращает повторы —
+	// последовательность AUTH: → READY на сервере не смещается. Отправка
+	// идёт через единый Writer (PrioCh), отдельный ack не читается.
+	if authPayload != nil {
+		go func() {
+			defer proxyWg.Done()
+			plan := newAuthRetransmitPlan(time.Now())
+			t := time.NewTicker(authRetransmitPoll)
+			defer t.Stop()
+			for {
+				select {
+				case <-sessCtx.Done():
+					return
+				case now := <-t.C:
+					send, done := plan.step(now, liveness.lastRx.Load() > authRxBaseline)
+					if done {
+						return
+					}
+					if send {
+						select {
+						case slot.PrioCh <- pktBuf{buf: authPayload}:
+						default:
+						}
+					}
+				}
+			}
+		}()
+	}
 
 	proxyWg.Wait()
 	sessCancel()
@@ -688,7 +694,7 @@ func RunPing(
 ) (int64, error) {
 	startPing := time.Now()
 
-	target, err := selectTurnTarget(tp, creds.TurnURLs, 0)
+	target, err := selectTurnTarget(tp, creds.TurnURLs, 0, 0, nil)
 	if err != nil {
 		return 0, err
 	}
@@ -750,7 +756,7 @@ func RunPing(
 		if err != nil {
 			return 0, fmt.Errorf("RTP-obfs config: %w", err)
 		}
-		obfsWriteState, err = NewObfsState()
+		obfsWriteState, err = NewObfsState(tp.WrapKey)
 		if err != nil {
 			return 0, fmt.Errorf("RTP-obfs state: %w", err)
 		}
@@ -763,6 +769,7 @@ func RunPing(
 		buf := make([]byte, readBufSize+80)
 		plain := make([]byte, readBufSize)
 		var replay replayWindow
+		var unwrapNonce [12]byte
 		for {
 			n, _, err := relay.ReadFrom(buf)
 			if err != nil {
@@ -773,7 +780,7 @@ func RunPing(
 				if !obfsIsRTPPacket(payload) {
 					continue
 				}
-				m, err := obfsUnwrapPacket(tp.WrapKey, payload, plain)
+				m, err := obfsUnwrapPacket(tp.WrapKey, payload, plain, &unwrapNonce)
 				if err != nil {
 					continue
 				}
@@ -791,6 +798,7 @@ func RunPing(
 		defer relayWg.Done()
 		defer sessCancel()
 		b := make([]byte, readBufSize)
+		wrapBuf := make([]byte, readBufSize+160)
 		for {
 			n, _, err := pipeA.ReadFrom(b)
 			if err != nil {
@@ -798,10 +806,11 @@ func RunPing(
 			}
 			out := b[:n]
 			if useWrap {
-				wrapped, err := obfsWrapPacket(tp.WrapKey, out, obfsCfg, obfsWriteState)
+				wrapped, err := obfsWrapPacket(wrapBuf[:0], out, obfsCfg, obfsWriteState)
 				if err != nil {
 					return
 				}
+				wrapBuf = wrapped[:0]
 				out = wrapped
 			}
 			_, _ = relay.WriteTo(out, peer)

@@ -29,10 +29,14 @@ func ipv6UDPPacket(sport, dport uint16, size int) []byte {
 	return pkt
 }
 
+// testPkt оборачивает сырые байты в pktBuf без пула (slot=nil, putPktBuf
+// такой пакет просто игнорирует).
+func testPkt(b []byte) pktBuf { return pktBuf{buf: b} }
+
 func newTestWorkers(n int) []*WorkerSlot {
 	ws := make([]*WorkerSlot, n)
 	for i := range ws {
-		ws[i] = &WorkerSlot{ID: i, SendCh: make(chan []byte, 8), PrioCh: make(chan []byte, 4)}
+		ws[i] = &WorkerSlot{ID: i, SendCh: make(chan pktBuf, 8), PrioCh: make(chan pktBuf, 4)}
 	}
 	return ws
 }
@@ -92,7 +96,7 @@ func TestFlowPinnerKeepsFlowOnOneWorker(t *testing.T) {
 	var p flowPinner
 	game := ipv4Packet(17, ipA, ipB, 40000, 27015, 120)
 
-	if !p.send(ws, game, 1) {
+	if !p.send(ws, testPkt(game), 1) {
 		t.Fatal("small UDP must be pinned")
 	}
 	first := workerHolding(ws)
@@ -101,7 +105,7 @@ func TestFlowPinnerKeepsFlowOnOneWorker(t *testing.T) {
 	}
 	for i := 0; i < 20; i++ {
 		drain(ws)
-		if !p.send(ws, game, int64(2+i)) {
+		if !p.send(ws, testPkt(game), int64(2+i)) {
 			t.Fatal("send failed")
 		}
 		if got := workerHolding(ws); got != first {
@@ -116,7 +120,7 @@ func TestFlowPinnerSpreadsNewFlows(t *testing.T) {
 	used := map[int]bool{}
 	for port := uint16(1); port <= 4; port++ {
 		drain(ws)
-		if !p.send(ws, ipv4Packet(17, ipA, ipB, port, 9999, 100), 1) {
+		if !p.send(ws, testPkt(ipv4Packet(17, ipA, ipB, port, 9999, 100)), 1) {
 			t.Fatal("send failed")
 		}
 		used[workerHolding(ws).ID] = true
@@ -129,13 +133,13 @@ func TestFlowPinnerSpreadsNewFlows(t *testing.T) {
 func TestFlowPinnerSkipsLargeAndTCP(t *testing.T) {
 	ws := newTestWorkers(2)
 	var p flowPinner
-	if p.send(ws, ipv4Packet(17, ipA, ipB, 1, 443, pinnedUDPMax+1), 1) {
+	if p.send(ws, testPkt(ipv4Packet(17, ipA, ipB, 1, 443, pinnedUDPMax+1)), 1) {
 		t.Fatal("large UDP (bulk/QUIC) must use chunk dispatch")
 	}
-	if p.send(ws, ipv4Packet(6, ipA, ipB, 1, 443, 100), 1) {
+	if p.send(ws, testPkt(ipv4Packet(6, ipA, ipB, 1, 443, 100)), 1) {
 		t.Fatal("TCP must use chunk dispatch")
 	}
-	if p.send(nil, ipv4Packet(17, ipA, ipB, 1, 53, 60), 1) {
+	if p.send(nil, testPkt(ipv4Packet(17, ipA, ipB, 1, 53, 60)), 1) {
 		t.Fatal("no workers")
 	}
 }
@@ -144,7 +148,7 @@ func TestFlowPinnerRepinsWhenWorkerGone(t *testing.T) {
 	ws := newTestWorkers(3)
 	var p flowPinner
 	pkt := ipv4Packet(17, ipA, ipB, 1234, 53, 80)
-	p.send(ws, pkt, 1)
+	p.send(ws, testPkt(pkt), 1)
 	gone := workerHolding(ws)
 	drain(ws)
 
@@ -154,7 +158,7 @@ func TestFlowPinnerRepinsWhenWorkerGone(t *testing.T) {
 			rest = append(rest, w)
 		}
 	}
-	if !p.send(rest, pkt, 2) {
+	if !p.send(rest, testPkt(pkt), 2) {
 		t.Fatal("send after worker removal failed")
 	}
 	if got := workerHolding(rest); got == nil {
@@ -169,15 +173,15 @@ func TestFlowPinnerMovesOffOverloadedWorker(t *testing.T) {
 	ws := newTestWorkers(2)
 	var p flowPinner
 	pkt := ipv4Packet(17, ipA, ipB, 1, 53, 80)
-	p.send(ws, pkt, 1)
+	p.send(ws, testPkt(pkt), 1)
 	pinned := workerHolding(ws)
 	for len(pinned.PrioCh) < cap(pinned.PrioCh) {
-		pinned.PrioCh <- pkt
+		pinned.PrioCh <- testPkt(pkt)
 	}
 	for len(pinned.SendCh) < cap(pinned.SendCh) {
-		pinned.SendCh <- pkt
+		pinned.SendCh <- testPkt(pkt)
 	}
-	if !p.send(ws, pkt, 2) {
+	if !p.send(ws, testPkt(pkt), 2) {
 		t.Fatal("must move to the free worker instead of dropping")
 	}
 	other := ws[0]
@@ -192,8 +196,8 @@ func TestFlowPinnerMovesOffOverloadedWorker(t *testing.T) {
 func TestFlowPinnerForgetsIdleFlows(t *testing.T) {
 	ws := newTestWorkers(2)
 	var p flowPinner
-	p.send(ws, ipv4Packet(17, ipA, ipB, 1, 53, 80), 0)
-	p.send(ws, ipv4Packet(17, ipA, ipB, 2, 53, 80), pinnedFlowIdleMS+pinnedSweepEveryMS+1)
+	p.send(ws, testPkt(ipv4Packet(17, ipA, ipB, 1, 53, 80)), 0)
+	p.send(ws, testPkt(ipv4Packet(17, ipA, ipB, 2, 53, 80)), pinnedFlowIdleMS+pinnedSweepEveryMS+1)
 	if len(p.flows) != 1 {
 		t.Fatalf("idle flow not swept: %d flows", len(p.flows))
 	}

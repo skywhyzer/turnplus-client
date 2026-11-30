@@ -47,14 +47,65 @@ func RequestConfig(conn net.Conn, localPort, deviceID, password string) (string,
 	return resp, nil
 }
 
+// BuildAuth собирает кадр авторизации. Возвращённый payload хранится в
+// RunSession для ретрансмита при тишине RX (см. authRetransmitPlan).
+func BuildAuth(deviceID, password string) []byte {
+	return []byte(fmt.Sprintf("AUTH:%s|%s", deviceID, password))
+}
+
 // SendAuth отправляет команду авторизации, чтобы сервер мог связать соединение с устройством
 func SendAuth(conn net.Conn, deviceID, password string) error {
-	payload := fmt.Sprintf("AUTH:%s|%s", deviceID, password)
-	if _, err := conn.Write([]byte(payload)); err != nil {
+	payload := BuildAuth(deviceID, password)
+	if _, err := conn.Write(payload); err != nil {
 		return fmt.Errorf("отправка AUTH: %w", err)
 	}
 
 	return nil
+}
+
+// ─── AUTH-ретрансмит при полной тишине RX ───
+//
+// Сервер отвечает на AUTH: кадром READY (и дальше уже пошли данные туннеля).
+// Если ответ потерялся, поток висит без трафика. Повторяем AUTH: только пока
+// не пришёл НИ ОДИН входящий байт (ни READY, ни данные, ни 0xFF-понг):
+// первый RX немедленно прекращает повторы, чтобы не сместить
+// последовательность AUTH: → READY. Максимум authRetransmitMax повторов.
+
+const (
+	// authRetransmitInterval — сколько тишины ждать перед повтором.
+	authRetransmitInterval = 4 * time.Second
+	// authRetransmitMax — сколько ДОПОЛНИТЕЛЬНЫХ отправок (всего ≤ 3).
+	authRetransmitMax = 2
+	// authRetransmitPoll — шаг опроса часов/RX-флага в горутине.
+	authRetransmitPoll = 500 * time.Millisecond
+)
+
+// authRetransmitPlan — чистая логика повторов, отделённая от сети, чтобы
+// проверяться юнит-тестами (первый RX → стоп, лимит попыток).
+type authRetransmitPlan struct {
+	lastSent    time.Time
+	retransmits int
+}
+
+func newAuthRetransmitPlan(now time.Time) *authRetransmitPlan {
+	return &authRetransmitPlan{lastSent: now}
+}
+
+// step решает, слать ли очередной повтор сейчас. done=true — больше повторов
+// не будет (пришёл RX или исчерпан лимит).
+func (p *authRetransmitPlan) step(now time.Time, rxSeen bool) (send, done bool) {
+	if rxSeen {
+		return false, true
+	}
+	if p.retransmits >= authRetransmitMax {
+		return false, true
+	}
+	if now.Sub(p.lastSent) < authRetransmitInterval {
+		return false, false
+	}
+	p.lastSent = now
+	p.retransmits++
+	return true, false
 }
 
 // RequestRawConfig запрашивает у сервера конфигурацию для raw-IP режима

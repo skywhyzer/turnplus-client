@@ -89,7 +89,7 @@ func probeTURNWithCreds(ctx context.Context, tp *TurnParams, user, pass string, 
 
 	var lastErr error
 	for a := 0; a < attempts; a++ {
-		target, err := selectTurnTarget(tp, turnURLs, idx+a)
+		target, err := selectTurnTarget(tp, turnURLs, idx+a, 0, nil)
 		if err != nil {
 			lastErr = err
 			continue

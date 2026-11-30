@@ -8,6 +8,7 @@ import android.util.Log
 import com.turnplus.core.tun.AppFilterMode
 import com.turnplus.core.tun.BypassRoutes
 import com.turnplus.core.tun.TunParams
+import com.turnplus.engine.wdtt.WdttMtuPolicy
 import com.wireguard.android.backend.GoBackend
 import com.wireguard.android.backend.Tunnel
 import com.wireguard.config.Config
@@ -118,9 +119,11 @@ class WgTunnelHelper(
             }
             if (parsedConfig.`interface`.mtu.isPresent) {
                 val serverMtu = parsedConfig.`interface`.mtu.get()
-                builder.parseMtu(serverMtu.coerceAtLeast(1280).toString())
+                // T11: разрешаем серверу опускать WG MTU до 1200 (проблемные
+                // мобильные сети); раньше clamp был 1280 и 1220..1240 терялись.
+                builder.parseMtu(WdttMtuPolicy.clampWgMtu(serverMtu).toString())
             } else {
-                builder.parseMtu("1280")
+                builder.parseMtu(WdttMtuPolicy.DEFAULT_WG_MTU.toString())
             }
             builder.parsePrivateKey(parsedConfig.`interface`.keyPair.privateKey.toBase64())
 

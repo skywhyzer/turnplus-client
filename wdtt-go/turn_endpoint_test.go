@@ -92,7 +92,7 @@ func TestSelectTurnTarget(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := selectTurnTarget(&tt.tp, tt.entries, tt.idx)
+			got, err := selectTurnTarget(&tt.tp, tt.entries, tt.idx, 0, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -102,8 +102,46 @@ func TestSelectTurnTarget(t *testing.T) {
 		})
 	}
 
-	if _, err := selectTurnTarget(&TurnParams{}, nil, 0); err == nil {
+	if _, err := selectTurnTarget(&TurnParams{}, nil, 0, 0, nil); err == nil {
 		t.Fatal("expected error for empty TURN list")
+	}
+}
+
+// TestSelectTurnTargetAttemptRotation — T10.1: адрес сдвигается на attempt,
+// а не долбится один и тот же на каждом ретрае воркера.
+func TestSelectTurnTargetAttemptRotation(t *testing.T) {
+	vk := []string{"1.1.1.1:3478", "2.2.2.2:3478", "3.3.3.3:3478"}
+	tp := &TurnParams{}
+	cases := []struct {
+		idx, attempt int
+		want         string
+	}{
+		{0, 0, "1.1.1.1:3478"},
+		{0, 1, "2.2.2.2:3478"},
+		{0, 2, "3.3.3.3:3478"},
+		{0, 3, "1.1.1.1:3478"},
+		{1, 1, "3.3.3.3:3478"},
+		{5, 2, "2.2.2.2:3478"},
+		{-1, 0, "2.2.2.2:3478"},
+	}
+	for _, c := range cases {
+		got, err := selectTurnTarget(tp, vk, c.idx, c.attempt, nil)
+		if err != nil {
+			t.Fatalf("idx=%d attempt=%d: %v", c.idx, c.attempt, err)
+		}
+		if got.Addr != c.want {
+			t.Fatalf("idx=%d attempt=%d: got %s, want %s", c.idx, c.attempt, got.Addr, c.want)
+		}
+	}
+
+	// Свои адреса ротируются тем же индексом.
+	tpOwn := &TurnParams{Hosts: []string{"9.9.9.9:19302", "8.8.8.8:19302"}}
+	got, err := selectTurnTarget(tpOwn, vk, 0, 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Addr != "8.8.8.8:19302" {
+		t.Fatalf("own hosts attempt rotation: got %s, want 8.8.8.8:19302", got.Addr)
 	}
 }
 
@@ -156,7 +194,7 @@ func TestTURNOverTCPRelaysData(t *testing.T) {
 
 	// Адрес от "VK" заведомо мёртвый — подключение должно пойти на свой адрес.
 	tp := &TurnParams{Transport: "tcp", Hosts: []string{ln.Addr().String()}}
-	target, err := selectTurnTarget(tp, []string{"192.0.2.1:3478"}, 0)
+	target, err := selectTurnTarget(tp, []string{"192.0.2.1:3478"}, 0, 0, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

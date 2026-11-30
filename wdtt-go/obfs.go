@@ -14,6 +14,11 @@
 // extension) variant on receive by checking the X bit — that longer format
 // existed briefly and some deployed servers may still send it — but this
 // client always WRITES the plain 12-byte form.
+//
+// Zero padding is allowed on write (RFC 3550 §5.1): if the random padding
+// draw is zero, the P bit is cleared and no PadLen byte is appended. The
+// receive path has always accepted both P=0 and P=1 packets, so the change
+// is one-way compatible with deployed servers.
 
 package main
 
@@ -26,86 +31,166 @@ import (
 	"strings"
 	"sync"
 
+	"golang.org/x/crypto/chacha20"
 	"golang.org/x/crypto/chacha20poly1305"
 )
 
-var aeadCache sync.Map
+// ─── AEAD cache ───
+//
+// Keys are stored in a [wrapKeyLen]byte array so lookups do not allocate a
+// string (the previous sync.Map keyed by string(key) allocated on every
+// packet). The cache is process-wide: the wrap key is derived from the
+// connection password and is the same for every worker.
 
-const replayWindowSpan = uint64(4096 * 961)
-const replayWindowMaxEntries = 8192
+var (
+	aeadCacheMu sync.RWMutex
+	aeadCache   = make(map[[wrapKeyLen]byte]cipher.AEAD)
+)
+
+func getAEAD(key []byte) (cipher.AEAD, error) {
+	if len(key) != wrapKeyLen {
+		return nil, fmt.Errorf("obfs: key must be %d bytes", wrapKeyLen)
+	}
+	var k [wrapKeyLen]byte
+	copy(k[:], key)
+
+	aeadCacheMu.RLock()
+	aead, ok := aeadCache[k]
+	aeadCacheMu.RUnlock()
+	if ok {
+		return aead, nil
+	}
+
+	created, err := chacha20poly1305.New(key)
+	if err != nil {
+		return nil, err
+	}
+	aeadCacheMu.Lock()
+	if existing, ok := aeadCache[k]; ok {
+		aeadCacheMu.Unlock()
+		return existing, nil
+	}
+	aeadCache[k] = created
+	aeadCacheMu.Unlock()
+	return created, nil
+}
+
+// ─── Replay window ───
+//
+// O(1) sliding-window replay protection, RFC 6479-style ring mask on
+// replayWindowBits = 4096 sequence numbers: bitmap [64]uint64 (512 bytes
+// inline, zero allocs on the hot path). Это тот же контракт, что у сервера
+// (turnplus-server/internal/obfs/rtp.go и 02_CONTRACTS.md §2): знаковая дельта
+// int16 (порог 0x8000), кольцевая позиция bitPos(seq) = seq & 4095, окно
+// привязано к одному SSRC. Sequence numbers are uint16 and wrap around; a wrap
+// from 0xffff to 0x0000 is correctly seen as +1. The zero value is ready to
+// use.
+//
+// Окно в 4096 пакетов (а не 64) важно для downlink через VK TURN на мобильных
+// сетях: при reordering/handover валидный пакет может отстать больше чем на
+// 64 позиции, и слишком узкое окно давало бы ложный «старше окна» дроп.
+
+const (
+	replayWindowBits  = 4096
+	replayWindowWords = replayWindowBits / 64
+)
 
 type replayWindow struct {
 	mu          sync.Mutex
-	seen        map[[12]byte]uint64
 	ssrc        uint32
-	highestTime uint64
+	highest     uint16
+	bitmap      [replayWindowWords]uint64 // кольцевая маска: бит pos = seq&4095
 	initialized bool
 }
 
+// bitPos — позиция sequence number в кольцевой маске.
+func bitPos(seq uint16) uint { return uint(seq) & (replayWindowBits - 1) }
+
+func (w *replayWindow) hasBit(pos uint) bool {
+	return w.bitmap[pos>>6]&(uint64(1)<<(pos&63)) != 0
+}
+
+func (w *replayWindow) setBit(pos uint) {
+	w.bitmap[pos>>6] |= uint64(1) << (pos & 63)
+}
+
+func (w *replayWindow) clearBit(pos uint) {
+	w.bitmap[pos>>6] &^= uint64(1) << (pos & 63)
+}
+
+func (w *replayWindow) clearAll() {
+	for i := range w.bitmap {
+		w.bitmap[i] = 0
+	}
+}
+
+// Reset возвращает окно в исходное (zero-value) состояние.
+func (w *replayWindow) Reset() {
+	w.mu.Lock()
+	w.ssrc = 0
+	w.highest = 0
+	w.clearAll()
+	w.initialized = false
+	w.mu.Unlock()
+}
+
+// accept проверяет, является ли пакет свежим (не дубликатом и не слишком
+// старым), и запоминает его. Порядок вызова в hot path: сначала AEAD-verify,
+// потом accept — как и раньше.
 func (w *replayWindow) accept(wire []byte) bool {
 	if len(wire) < rtpHeaderLenLegacy {
 		return false
 	}
 	ssrc := binary.BigEndian.Uint32(wire[8:12])
 	seq := binary.BigEndian.Uint16(wire[2:4])
-	ts := binary.BigEndian.Uint32(wire[4:8])
-	var nonce [12]byte
-	copy(nonce[:], obfsBuildNonce(ssrc, seq, ts))
+
 	w.mu.Lock()
 	defer w.mu.Unlock()
+
 	if !w.initialized {
 		w.ssrc = ssrc
-		w.highestTime = uint64(ts)
-		w.seen = make(map[[12]byte]uint64, 4096)
+		w.highest = seq
+		w.clearAll()
+		w.setBit(bitPos(seq))
 		w.initialized = true
-	} else if w.ssrc != ssrc {
+		return true
+	}
+	if w.ssrc != ssrc {
 		return false
 	}
-	if _, exists := w.seen[nonce]; exists {
-		return false
-	}
-	base := w.highestTime &^ uint64(0xffffffff)
-	extended := base | uint64(ts)
-	if extended+(1<<31) < w.highestTime {
-		extended += 1 << 32
-	} else if extended > w.highestTime+(1<<31) && extended >= 1<<32 {
-		extended -= 1 << 32
-	}
-	if extended+replayWindowSpan < w.highestTime {
-		return false
-	}
-	if extended > w.highestTime {
-		w.highestTime = extended
-	}
-	if len(w.seen) >= replayWindowMaxEntries {
-		cutoff := w.highestTime - min(w.highestTime, replayWindowSpan)
-		for value, packetTime := range w.seen {
-			if packetTime < cutoff {
-				delete(w.seen, value)
+
+	diff := int(int16(seq - w.highest))
+	switch {
+	case diff > 0:
+		// Пакет впереди окна. Слоты (highest+1 .. seq) теперь попадают в
+		// окно, поэтому их старые биты надо погасить — иначе пакет с той же
+		// кольцевой позицией будет ошибочно принят за дубликат. При прыжке
+		// на окно и больше просто чистим маску целиком.
+		advance := diff
+		if advance >= replayWindowBits {
+			w.clearAll()
+		} else {
+			for i := 1; i <= advance; i++ {
+				w.clearBit(bitPos(w.highest + uint16(i)))
 			}
 		}
-		if len(w.seen) >= replayWindowMaxEntries {
-			return false
+		w.highest = seq
+		w.setBit(bitPos(seq))
+		return true
+	case diff == 0:
+		return false // дубликат текущего highest
+	default:
+		behind := -diff
+		if behind >= replayWindowBits {
+			return false // старше окна
 		}
+		pos := bitPos(seq)
+		if w.hasBit(pos) {
+			return false // дубликат внутри окна
+		}
+		w.setBit(pos)
+		return true
 	}
-	w.seen[nonce] = extended
-	return true
-}
-
-func getAEAD(key []byte) (cipher.AEAD, error) {
-	if len(key) != wrapKeyLen {
-		return nil, fmt.Errorf("obfs: key must be %d bytes", wrapKeyLen)
-	}
-	keyStr := string(key)
-	if val, ok := aeadCache.Load(keyStr); ok {
-		return val.(cipher.AEAD), nil
-	}
-	aead, err := chacha20poly1305.New(key)
-	if err != nil {
-		return nil, err
-	}
-	aeadCache.Store(keyStr, aead)
-	return aead, nil
 }
 
 // ─── Configuration ───
@@ -114,7 +199,7 @@ func getAEAD(key []byte) (cipher.AEAD, error) {
 type ObfsConfig struct {
 	SSRC        uint32 // Synchronization Source — random per session
 	PayloadType uint8  // RTP payload type (111 = OPUS dynamic)
-	PaddingMax  int    // Max random padding bytes appended
+	PaddingMax  int    // Max random padding bytes appended (0 => always P=0)
 }
 
 // NewObfsConfig creates a config with random SSRC and sane defaults.
@@ -146,18 +231,89 @@ func normalizeObfsMode(mode string) string {
 	return "audio"
 }
 
+// ─── Buffered random for padding ───
+//
+// Padding bytes are drawn from a ChaCha20 stream seeded once with
+// crypto/rand, so the per-packet hot path never touches the OS RNG.
+
+const obfsRngBufSize = 128
+
+type obfsRNG struct {
+	c   *chacha20.Cipher
+	buf [obfsRngBufSize]byte
+	pos int
+}
+
+func newObfsRNG() (*obfsRNG, error) {
+	var seed [32]byte
+	var nonce [chacha20.NonceSize]byte
+	if _, err := rand.Read(seed[:]); err != nil {
+		return nil, fmt.Errorf("obfs: rng seed: %w", err)
+	}
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return nil, fmt.Errorf("obfs: rng nonce: %w", err)
+	}
+	c, err := chacha20.NewUnauthenticatedCipher(seed[:], nonce[:])
+	if err != nil {
+		return nil, fmt.Errorf("obfs: rng cipher: %w", err)
+	}
+	return &obfsRNG{c: c, pos: obfsRngBufSize}, nil
+}
+
+func (r *obfsRNG) refill() {
+	r.c.XORKeyStream(r.buf[:], r.buf[:])
+	r.pos = 0
+}
+
+func (r *obfsRNG) nextByte() byte {
+	if r.pos >= obfsRngBufSize {
+		r.refill()
+	}
+	b := r.buf[r.pos]
+	r.pos++
+	return b
+}
+
+func (r *obfsRNG) fill(dst []byte) {
+	for len(dst) > 0 {
+		if r.pos >= obfsRngBufSize {
+			r.refill()
+		}
+		n := copy(dst, r.buf[r.pos:])
+		r.pos += n
+		dst = dst[n:]
+	}
+}
+
 // ─── Per-direction state (sequence + timestamp counters) ───
 
-// ObfsState tracks monotonically increasing RTP sequence number and timestamp using a 48-bit packet counter.
+// ObfsState tracks monotonically increasing RTP sequence number and timestamp
+// using a 48-bit packet counter. It also caches the AEAD (so the hot path does
+// not re-derive it) and owns the buffered padding RNG and the nonce scratch.
 type ObfsState struct {
 	mu      sync.Mutex
 	initSeq uint16
 	initTs  uint32
 	count   uint64
+	aead    cipher.AEAD
+	rng     *obfsRNG
+	nonce   [12]byte
 }
 
-// NewObfsState creates a state with random initial seq/ts and count=0.
-func NewObfsState() (*ObfsState, error) {
+// NewObfsState creates a state with random initial seq/ts, count=0 and the
+// AEAD for key cached for the lifetime of the session.
+func NewObfsState(key []byte) (*ObfsState, error) {
+	if len(key) != wrapKeyLen {
+		return nil, fmt.Errorf("obfs: key must be %d bytes (got %d)", wrapKeyLen, len(key))
+	}
+	aead, err := getAEAD(key)
+	if err != nil {
+		return nil, fmt.Errorf("obfs: cipher init: %w", err)
+	}
+	rng, err := newObfsRNG()
+	if err != nil {
+		return nil, err
+	}
 	var buf [6]byte
 	if _, err := rand.Read(buf[:]); err != nil {
 		return nil, err
@@ -166,21 +322,22 @@ func NewObfsState() (*ObfsState, error) {
 		initSeq: binary.BigEndian.Uint16(buf[0:2]),
 		initTs:  binary.BigEndian.Uint32(buf[2:6]),
 		count:   0,
+		aead:    aead,
+		rng:     rng,
 	}, nil
 }
 
 // ─── Nonce derivation ───
 
-// obfsBuildNonce deterministically builds a 12-byte AEAD nonce from RTP fields.
+// obfsBuildNonce deterministically fills dst with the 12-byte AEAD nonce from
+// RTP fields:
 //
 //	[SSRC 4B][SeqNum 2B][0x00 0x00][Timestamp 4B]
-func obfsBuildNonce(ssrc uint32, seq uint16, ts uint32) []byte {
-	n := make([]byte, 12)
-	binary.BigEndian.PutUint32(n[0:4], ssrc)
-	binary.BigEndian.PutUint16(n[4:6], seq)
-	// n[6], n[7] = 0x00 — zero padding for unique nonce space
-	binary.BigEndian.PutUint32(n[8:12], ts)
-	return n
+func obfsBuildNonce(dst *[12]byte, ssrc uint32, seq uint16, ts uint32) {
+	binary.BigEndian.PutUint32(dst[0:4], ssrc)
+	binary.BigEndian.PutUint16(dst[4:6], seq)
+	// dst[6], dst[7] = 0x00 — zero padding for unique nonce space
+	binary.BigEndian.PutUint32(dst[8:12], ts)
 }
 
 // rtpHeaderLenFull is the base 12-byte RTP header plus a one-byte-header RTP
@@ -196,13 +353,22 @@ const (
 
 // ─── Wrap (encrypt + add RTP header) ───
 
-// obfsWrapPacket wraps a plaintext payload into an RTP-like packet with authenticated encryption.
-// The output looks like:
+// obfsWrapPacket wraps a plaintext payload into an RTP-like packet with
+// authenticated encryption. The output looks like:
 //
-//	[V=2,P=1,X=0,CC=0 | PT | SeqNum | Timestamp | SSRC | encrypted_payload | padding | padLen]
-func obfsWrapPacket(key, payload []byte, cfg *ObfsConfig, state *ObfsState) ([]byte, error) {
-	if len(key) != wrapKeyLen {
-		return nil, fmt.Errorf("obfs: key must be %d bytes (got %d)", wrapKeyLen, len(key))
+//	[V=2,P,X=0,CC=0 | PT | SeqNum | Timestamp | SSRC | encrypted_payload | padding | padLen]
+//
+// dst is an optional caller-owned scratch buffer: when it has enough capacity
+// the packet is built in place and no per-packet allocation happens. The
+// returned slice aliases dst, so the caller must consume/copy it before the
+// next wrap with the same buffer.
+//
+// P=1 iff at least one padding byte follows the ciphertext; in that case the
+// last byte is the total padding count (including itself). With a zero random
+// draw the P bit is cleared and no PadLen byte is written (P=0).
+func obfsWrapPacket(dst, payload []byte, cfg *ObfsConfig, state *ObfsState) ([]byte, error) {
+	if state == nil || state.aead == nil {
+		return nil, errors.New("obfs: nil state")
 	}
 	if len(payload) == 0 {
 		return nil, errors.New("obfs: empty payload")
@@ -211,55 +377,54 @@ func obfsWrapPacket(key, payload []byte, cfg *ObfsConfig, state *ObfsState) ([]b
 	state.mu.Lock()
 	c := state.count
 	state.count++
-	state.mu.Unlock()
 
 	seq := state.initSeq + uint16(c)
 	ts := state.initTs + uint32(c)*960 + uint32(c>>16)
 
-	// Build nonce from RTP fields
-	nonce := obfsBuildNonce(cfg.SSRC, seq, ts)
+	obfsBuildNonce(&state.nonce, cfg.SSRC, seq, ts)
+	nonce := state.nonce[:]
 
-	// Determine padding
+	// Padding: 0..PaddingMax random bytes; padRand == 0 means P=0 and no
+	// PadLen byte at all. When padRand > 0 the total padding is padRand+1
+	// (the last padding byte is the count itself).
 	padRand := 0
 	if cfg.PaddingMax > 0 {
-		var rndBuf [1]byte
-		if _, err := rand.Read(rndBuf[:]); err != nil {
-			return nil, fmt.Errorf("obfs: padding random: %w", err)
-		}
-		padRand = int(rndBuf[0]) % cfg.PaddingMax
+		padRand = int(state.rng.nextByte()) % (cfg.PaddingMax + 1)
 	}
-	padTotal := padRand + 1 // +1 for the length byte itself
+	padTotal := 0
+	if padRand > 0 {
+		padTotal = padRand + 1
+	}
 
 	headerLen := rtpHeaderLenLegacy
-
-	// Allocate output: header + payload + AEAD tag + padTotal
 	outLen := headerLen + len(payload) + chacha20poly1305.Overhead + padTotal
-	out := make([]byte, outLen)
+	if cap(dst) < outLen {
+		dst = make([]byte, outLen)
+	} else {
+		dst = dst[:outLen]
+	}
+	out := dst
 
 	// RTP Header (12 bytes, no extension).
 	// Byte 0 bit layout: V(2) P(1) X(1) CC(4) — masks 0xC0/0x20/0x10/0x0F.
-	out[0] = 0x80 | 0x20 // V=2, P=1 (padding present), X=0 (no extension)
+	out[0] = 0x80 // V=2, X=0 (no extension)
+	if padTotal > 0 {
+		out[0] |= 0x20 // P=1
+	}
 	out[1] = cfg.PayloadType & 0x7F
 	binary.BigEndian.PutUint16(out[2:4], seq)
 	binary.BigEndian.PutUint32(out[4:8], ts)
 	binary.BigEndian.PutUint32(out[8:12], cfg.SSRC)
 
-	aead, err := getAEAD(key)
-	if err != nil {
-		return nil, fmt.Errorf("obfs: cipher init: %w", err)
-	}
-	sealed := aead.Seal(out[headerLen:headerLen], nonce, payload, out[:headerLen])
+	sealed := state.aead.Seal(out[headerLen:headerLen], nonce, payload, out[:headerLen])
 
-	// Random padding bytes
-	padStart := headerLen + len(sealed)
-	if padRand > 0 {
-		if _, err := rand.Read(out[padStart : padStart+padRand]); err != nil {
-			return nil, fmt.Errorf("obfs: padding bytes: %w", err)
-		}
+	if padTotal > 0 {
+		padStart := headerLen + len(sealed)
+		state.rng.fill(out[padStart : padStart+padRand])
+		// Last byte = total padding count (RFC 3550 §5.1).
+		out[outLen-1] = byte(padTotal)
 	}
-
-	// Last byte = total padding count (RFC 3550 §5.1)
-	out[outLen-1] = byte(padTotal)
+	state.mu.Unlock()
 
 	return out, nil
 }
@@ -268,7 +433,20 @@ func obfsWrapPacket(key, payload []byte, cfg *ObfsConfig, state *ObfsState) ([]b
 
 // obfsUnwrapPacket strips the RTP header+extension, removes padding, and
 // decrypts the payload. Returns number of plaintext bytes written to dst.
-func obfsUnwrapPacket(key, wire, dst []byte) (int, error) {
+//
+// nonce is an optional caller-owned scratch buffer (12 bytes) reused across
+// packets so the hot path does not allocate; nil is allowed for one-off calls
+// (тогда буфер создаётся на холодном пути).
+func obfsUnwrapPacket(key, wire, dst []byte, nonce *[12]byte) (int, error) {
+	if nonce == nil {
+		var local [12]byte
+		return obfsUnwrapPacketNonce(key, wire, dst, &local)
+	}
+	return obfsUnwrapPacketNonce(key, wire, dst, nonce)
+}
+
+// obfsUnwrapPacketNonce — горячий путь: nonce всегда не nil.
+func obfsUnwrapPacketNonce(key, wire, dst []byte, nonce *[12]byte) (int, error) {
 	if len(key) != wrapKeyLen {
 		return 0, fmt.Errorf("obfs: key must be %d bytes (got %d)", wrapKeyLen, len(key))
 	}
@@ -299,7 +477,7 @@ func obfsUnwrapPacket(key, wire, dst []byte) (int, error) {
 	ts := binary.BigEndian.Uint32(wire[4:8])
 	ssrc := binary.BigEndian.Uint32(wire[8:12])
 
-	// Handle padding (P bit)
+	// Handle padding (P bit). P=0 is accepted and means no padding bytes at all.
 	payloadEnd := len(wire)
 	if wire[0]&0x20 != 0 {
 		padLen := int(wire[len(wire)-1])
@@ -318,12 +496,12 @@ func obfsUnwrapPacket(key, wire, dst []byte) (int, error) {
 	}
 
 	// Build nonce and decrypt
-	nonce := obfsBuildNonce(ssrc, seq, ts)
+	obfsBuildNonce(nonce, ssrc, seq, ts)
 	aead, err := getAEAD(key)
 	if err != nil {
 		return 0, fmt.Errorf("obfs: cipher init: %w", err)
 	}
-	plain, err := aead.Open(dst[:0], nonce, wire[headerLen:payloadEnd], wire[:headerLen])
+	plain, err := aead.Open(dst[:0], nonce[:], wire[headerLen:payloadEnd], wire[:headerLen])
 	if err != nil {
 		return 0, fmt.Errorf("obfs: auth: %w", err)
 	}

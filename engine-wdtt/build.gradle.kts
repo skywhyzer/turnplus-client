@@ -25,4 +25,6 @@ dependencies {
     // GoBackend + парсер WireGuard-конфигов.
     implementation("com.wireguard.android:tunnel:1.0.20230706")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+    // T11: юнит-тесты чистой политики MTU (WdttMtuPolicy).
+    testImplementation("junit:junit:4.13.2")
 }

@@ -10,25 +10,42 @@ import (
 	"time"
 )
 
+// pktBuf — пакет из pktPool: buf — данные, slot — указатель на пуловый
+// slice-header. Пара нужна, чтобы возвращать буфер в пул без boxing
+// (sync.Pool.Put(interface{}) от []byte аллоцирует заголовок на heap;
+// *[]byte — нет).
+type pktBuf struct {
+	buf  []byte
+	slot *[]byte
+}
+
 var pktPool = sync.Pool{
 	New: func() interface{} {
-		return make([]byte, 2048)
+		b := make([]byte, 2048)
+		return &b
 	},
 }
 
-func getPktBuf(size int) []byte {
-	b := pktPool.Get().([]byte)
+func getPktBuf(size int) pktBuf {
+	bp := pktPool.Get().(*[]byte)
+	b := *bp
 	if cap(b) < size {
 		b = make([]byte, size)
 	}
-	return b[:size]
+	b = b[:size]
+	*bp = b
+	return pktBuf{buf: b, slot: bp}
 }
 
-func putPktBuf(b []byte) {
-	if cap(b) < 2048 {
+func putPktBuf(p pktBuf) {
+	if p.slot == nil {
 		return
 	}
-	pktPool.Put(b[:cap(b)])
+	if cap(p.buf) < 2048 {
+		return
+	}
+	*p.slot = p.buf[:cap(p.buf)]
+	pktPool.Put(p.slot)
 }
 
 const (
@@ -82,8 +99,8 @@ func chunkSizeFor(pktSize int) int {
 
 type WorkerSlot struct {
 	ID     int
-	SendCh chan []byte
-	PrioCh chan []byte
+	SendCh chan pktBuf
+	PrioCh chan pktBuf
 }
 
 type Dispatcher struct {
@@ -98,7 +115,7 @@ type Dispatcher struct {
 	rrCount       int   // сколько пакетов отправлено в текущий worker в рамках текущего chunk'а
 	lastPktTime   int64 // unix millis последнего пакета — для сброса chunk'а после паузы
 	chunkStartTs  int64 // unix millis начала текущего chunk'а — для maxDwellMS
-	ReturnCh      chan []byte
+	ReturnCh      chan pktBuf
 	ctx           context.Context
 	cancel        context.CancelFunc
 	wg            sync.WaitGroup
@@ -126,7 +143,7 @@ func NewDispatcher(ctx context.Context, localConn net.PacketConn, stats *Stats) 
 	d := &Dispatcher{
 		localConn: localConn,
 		ready:     ready,
-		ReturnCh:  make(chan []byte, returnChBuf),
+		ReturnCh:  make(chan pktBuf, returnChBuf),
 		ctx:       dctx,
 		cancel:    dcancel,
 		stats:     stats,
@@ -147,7 +164,7 @@ func NewDispatcherPendingTUN(ctx context.Context, stats *Stats) *Dispatcher {
 	dctx, dcancel := context.WithCancel(ctx)
 	d := &Dispatcher{
 		ready:    make(chan struct{}),
-		ReturnCh: make(chan []byte, returnChBuf),
+		ReturnCh: make(chan pktBuf, returnChBuf),
 		ctx:      dctx,
 		cancel:   dcancel,
 		stats:    stats,
@@ -274,7 +291,7 @@ func (d *Dispatcher) readLoop() {
 		}
 
 		pkt := getPktBuf(n)
-		copy(pkt, buf[:n])
+		copy(pkt.buf, buf[:n])
 		pktSize := n
 
 		d.mu.Lock()
@@ -416,9 +433,9 @@ func (d *Dispatcher) writeLoop() {
 		case pkt := <-d.ReturnCh:
 			if d.tunFile != nil {
 				if atomic.CompareAndSwapUint32(&d.firstPktDown, 0, 1) {
-					log.Printf("[ДИСП] [ДЕБАГ] Отправляем ПЕРВЫЙ пакет обратно в TUN (%d байт)", len(pkt))
+					log.Printf("[ДИСП] [ДЕБАГ] Отправляем ПЕРВЫЙ пакет обратно в TUN (%d байт)", len(pkt.buf))
 				}
-				if _, err := d.tunFile.Write(pkt); err != nil {
+				if _, err := d.tunFile.Write(pkt.buf); err != nil {
 					if d.ctx.Err() != nil {
 						putPktBuf(pkt)
 						return
@@ -427,7 +444,7 @@ func (d *Dispatcher) writeLoop() {
 						rawDiagf("writeLoop: первая ошибка записи в tunFile: %v", err)
 					}
 				}
-				d.stats.TotalBytesDown.Add(int64(len(pkt)))
+				d.stats.TotalBytesDown.Add(int64(len(pkt.buf)))
 				putPktBuf(pkt)
 				continue
 			}
@@ -439,15 +456,15 @@ func (d *Dispatcher) writeLoop() {
 			}
 			addr := *addrPtr
 			if atomic.CompareAndSwapUint32(&d.firstPktDown, 0, 1) {
-				log.Printf("[ДИСП] [ДЕБАГ] Отправляем ПЕРВЫЙ пакет обратно локальному WireGuard (%d байт) на адрес %s", len(pkt), addr.String())
+				log.Printf("[ДИСП] [ДЕБАГ] Отправляем ПЕРВЫЙ пакет обратно локальному WireGuard (%d байт) на адрес %s", len(pkt.buf), addr.String())
 			}
-			if _, err := d.localConn.WriteTo(pkt, addr); err != nil {
+			if _, err := d.localConn.WriteTo(pkt.buf, addr); err != nil {
 				if d.ctx.Err() != nil {
 					putPktBuf(pkt)
 					return
 				}
 			}
-			d.stats.TotalBytesDown.Add(int64(len(pkt)))
+			d.stats.TotalBytesDown.Add(int64(len(pkt.buf)))
 			putPktBuf(pkt)
 		}
 	}

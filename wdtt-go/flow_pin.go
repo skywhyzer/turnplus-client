@@ -80,11 +80,11 @@ func parseUDPFlowKey(pkt []byte) (udpFlowKey, bool) {
 // send пытается отправить мелкий UDP-пакет через закреплённый за его потоком
 // воркер. false — пакет не мелкий UDP или все подходящие очереди заняты;
 // тогда вызывающий отправляет его обычным путём. Вызывается под d.mu.
-func (p *flowPinner) send(workers []*WorkerSlot, pkt []byte, now int64) bool {
-	if len(pkt) > pinnedUDPMax || len(workers) == 0 {
+func (p *flowPinner) send(workers []*WorkerSlot, pkt pktBuf, now int64) bool {
+	if len(pkt.buf) > pinnedUDPMax || len(workers) == 0 {
 		return false
 	}
-	key, ok := parseUDPFlowKey(pkt)
+	key, ok := parseUDPFlowKey(pkt.buf)
 	if !ok {
 		return false
 	}
@@ -123,7 +123,7 @@ func (p *flowPinner) send(workers []*WorkerSlot, pkt []byte, now int64) bool {
 	return false
 }
 
-func trySendWorker(w *WorkerSlot, pkt []byte) bool {
+func trySendWorker(w *WorkerSlot, pkt pktBuf) bool {
 	select {
 	case w.PrioCh <- pkt:
 		return true

@@ -360,7 +360,7 @@ func (r *diagRelay) Close() {
 func (cfg *diagConfig) openRelay(ctx context.Context, creds *Credentials, idx int, transport string, keys []diagKeyRef) (*diagRelay, error) {
 	tp := *cfg.TP
 	tp.Transport = transport
-	target, err := selectTurnTarget(&tp, creds.TurnURLs, idx)
+	target, err := selectTurnTarget(&tp, creds.TurnURLs, idx, 0, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -439,6 +439,7 @@ func (f closerFunc) Close() error { return f() }
 func (r *diagRelay) readLoop() {
 	buf := make([]byte, 2048)
 	plain := make([]byte, 2048)
+	var unwrapNonce [12]byte
 	for {
 		n, _, err := r.relay.ReadFrom(buf)
 		if err != nil {
@@ -458,7 +459,7 @@ func (r *diagRelay) readLoop() {
 			continue
 		}
 		for _, k := range r.keys {
-			m, err := obfsUnwrapPacket(k.key, pkt, plain)
+			m, err := obfsUnwrapPacket(k.key, pkt, plain, &unwrapNonce)
 			if err != nil {
 				continue
 			}
@@ -502,10 +503,11 @@ func (r *diagRelay) probe(ctx context.Context, dst *net.UDPAddr, k diagKeyRef, p
 	if err != nil {
 		return diagProbeResult{}
 	}
-	state, err := NewObfsState()
+	state, err := NewObfsState(k.key)
 	if err != nil {
 		return diagProbeResult{}
 	}
+	wrapBuf := make([]byte, len(payload)+200)
 	deadline := time.NewTimer(diagProbeWindow)
 	defer deadline.Stop()
 	start := time.Now()
@@ -525,7 +527,8 @@ func (r *diagRelay) probe(ctx context.Context, dst *net.UDPAddr, k diagKeyRef, p
 			}
 			// Каждый повтор — новый кадр (свой seq/ts), иначе сервер
 			// отбросит его как повтор.
-			if wrapped, err := obfsWrapPacket(k.key, payload, cfg, state); err == nil {
+			if wrapped, err := obfsWrapPacket(wrapBuf[:0], payload, cfg, state); err == nil {
+				wrapBuf = wrapped[:0]
 				_, _ = r.relay.WriteTo(wrapped, dst)
 			}
 			continue
@@ -1008,7 +1011,7 @@ func (cfg *diagConfig) diagnose(ctx context.Context, rep *diagReporter) diagVerd
 		hosts = cfg.TP.Hosts
 	}
 	for i := 1; i < len(hosts); i++ {
-		if t, err := selectTurnTarget(cfg.TP, creds.TurnURLs, i); err == nil {
+		if t, err := selectTurnTarget(cfg.TP, creds.TurnURLs, i, 0, nil); err == nil {
 			if h1, _, _ := net.SplitHostPort(t.Addr); h1 != "" {
 				if h0, _, _ := net.SplitHostPort(relay.target.Addr); h0 != h1 {
 					altIdx = i

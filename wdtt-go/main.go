@@ -526,6 +526,9 @@ func main() {
 	}()
 
 	pool := newHashPool(hashes)
+	// health — TURN-адресный cooldown (host:port+transport). Отдельно от
+	// hashPool: тот про VK-звонки и необратим, здесь ошибки временные.
+	health := newTurnHealth()
 
 	var wg sync.WaitGroup
 	workerIDCounter := 1
@@ -573,7 +576,7 @@ func main() {
 		go func(groupID int, isFirstGroup bool, configChan chan<- string, workerIds []int, startHashIndex int, waitR <-chan struct{}, sigR chan<- struct{}) {
 			defer wg.Done()
 			workerGroupWithPool(ctx, groupID, startHashIndex, tp, peer, disp, localPort,
-				isFirstGroup, configChan, workerIds, &pauseFlag, *deviceID, *connPassword, stats, waitR, sigR, pool)
+				isFirstGroup, configChan, workerIds, &pauseFlag, *deviceID, *connPassword, stats, waitR, sigR, pool, health)
 		}(gID, isFirst, cc, ids, g, myWaitReady, mySignalReady)
 	}
 

@@ -140,6 +140,9 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
         private const val VK_ACCOUNT_UNSUPPORTED =
             "Режим аккаунта VK пока не поддерживается — используйте анонимный режим (хеш звонка)"
 
+        /** Fallback Raw MTU, если сервер не прислал числовой MTU (T11: было 1350). */
+        private const val DEFAULT_RAW_MTU_FALLBACK = WdttMtuPolicy.DEFAULT_RAW_MTU_FALLBACK
+
         /** Сервер прямо сказал, что с паролем/устройством; повторять бессмысленно (DiagVerdict.FATAL_CODES из qWDTT). */
         private val DIAG_FATAL_CODES =
             setOf("password_unknown", "password_expired", "password_deactivated", "device_limit")
@@ -1078,18 +1081,19 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
         }
         val ip = fields["IP"].orEmpty()
         val dnsCsv = fields["DNS"].orEmpty()
-        val mtu = fields["MTU"]?.toIntOrNull() ?: 1350
+        val mtu = fields["MTU"]?.toIntOrNull() ?: DEFAULT_RAW_MTU_FALLBACK
         launchRawTun(ip, dnsCsv, mtu)
     }
 
     /** Сырая строка "RAWCONF:ip|dns|mtu" (формат main.go до печати рамки). */
     private fun handleRawConfLine(rawConf: String) {
-        val parts = rawConf.trim().split("|")
-        if (parts.size != 3) {
+        // T11: разбор вынесен в WdttMtuPolicy (юнит-тесты, единый fallback MTU).
+        val conf = WdttMtuPolicy.parseRawConfLine(rawConf)
+        if (conf == null) {
             emitLog("rawtun_conf_error", "[RAW] Некорректный конфиг от сервера", 99, isError = true)
             return
         }
-        launchRawTun(parts[0], parts[1], parts[2].toIntOrNull() ?: 1350)
+        launchRawTun(conf.ip, conf.dnsCsv, conf.mtu)
     }
 
     /** Запуск raw-VPN с параметрами из RAWCONF (перенос строки 1190 оригинала). */

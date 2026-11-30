@@ -95,7 +95,7 @@ func TestWorkerGroupWithPoolFallsBackOnFatalCallError(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		workerGroupWithPool(ctx, 1, 0, tp, peer, nil, "9000", false, nil, nil, &pause, "dev1", "pass", stats, nil, nil, pool)
+		workerGroupWithPool(ctx, 1, 0, tp, peer, nil, "9000", false, nil, nil, &pause, "dev1", "pass", stats, nil, nil, pool, nil)
 	}()
 	wg.Wait()
 

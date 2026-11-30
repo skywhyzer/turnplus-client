@@ -85,38 +85,63 @@ type turnTarget struct {
 	Transport string
 }
 
-// selectTurnTarget выбирает TURN-адрес для сессии idx: адреса VK по кругу.
-// Свои адреса (tp.Hosts) заменяют хост VK, тоже по кругу между сессиями;
-// порт из своего адреса важнее -port, а -port важнее порта VK.
-func selectTurnTarget(tp *TurnParams, entries []string, idx int) (turnTarget, error) {
+// selectTurnTarget выбирает TURN-адрес для сессии idx с учётом номера
+// попытки attempt: базовый кандидат — entries[(idx+attempt) % len(entries)],
+// то есть при каждом ретрае воркера адрес сдвигается на следующий, а не
+// долбится один и тот же. Свои адреса (tp.Hosts) заменяют хост VK и
+// ротируются тем же индексом; порт из своего адреса важнее -port, а -port
+// важнее порта VK.
+//
+// health (может быть nil) переставляет кандидатов: сначала живые адреса в
+// порядке ротации, «остывающие» — только если живых не осталось.
+func selectTurnTarget(tp *TurnParams, entries []string, idx, attempt int, health *turnHealth) (turnTarget, error) {
 	if len(entries) == 0 {
 		return turnTarget{}, fmt.Errorf("нет TURN URL в учетных данных")
 	}
-	if idx < 0 {
-		idx = -idx
+	base := idx + attempt
+	if base < 0 {
+		base = -base
 	}
-	entry := entries[idx%len(entries)]
-	host, port, err := splitHostPortDefault(entry, defaultTURNPort)
-	if err != nil {
-		return turnTarget{}, fmt.Errorf("разбор TURN URL %q: %w", entry, err)
-	}
-	if tp.Port != "" {
-		port = tp.Port
-	}
-	if len(tp.Hosts) > 0 {
-		h, p, err := splitHostPortDefault(tp.Hosts[idx%len(tp.Hosts)], "")
+
+	candidates := make([]turnTarget, 0, len(entries))
+	var lastErr error
+	for k := 0; k < len(entries); k++ {
+		pos := base + k
+		entry := entries[pos%len(entries)]
+		host, port, err := splitHostPortDefault(entry, defaultTURNPort)
 		if err != nil {
-			return turnTarget{}, fmt.Errorf("свой TURN-адрес: %w", err)
+			lastErr = fmt.Errorf("разбор TURN URL %q: %w", entry, err)
+			continue
 		}
-		host = h
-		if p != "" {
-			port = p
+		if tp.Port != "" {
+			port = tp.Port
 		}
+		if len(tp.Hosts) > 0 {
+			h, p, hostErr := splitHostPortDefault(tp.Hosts[pos%len(tp.Hosts)], "")
+			if hostErr != nil {
+				lastErr = fmt.Errorf("свой TURN-адрес: %w", hostErr)
+				continue
+			}
+			host = h
+			if p != "" {
+				port = p
+			}
+		}
+		candidates = append(candidates, turnTarget{
+			Addr:      net.JoinHostPort(host, port),
+			Transport: normalizeTurnTransport(tp.Transport),
+		})
 	}
-	return turnTarget{
-		Addr:      net.JoinHostPort(host, port),
-		Transport: normalizeTurnTransport(tp.Transport),
-	}, nil
+	if len(candidates) == 0 {
+		if lastErr != nil {
+			return turnTarget{}, lastErr
+		}
+		return turnTarget{}, fmt.Errorf("нет валидных TURN-адресов")
+	}
+	if health != nil {
+		candidates = health.orderTargets(candidates)
+	}
+	return candidates[0], nil
 }
 
 // connectedUDPConn — обёртка для connected UDP socket → PacketConn

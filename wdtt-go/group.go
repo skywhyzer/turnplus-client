@@ -77,7 +77,7 @@ func WorkerGroup(
 	workerGroupWithPool(
 		ctx, groupID, hashIndex, tp, peer, d, localPort,
 		getConfig, configCh, workerIDs, pauseFlag, deviceID, password, stats,
-		waitReady, signalReady, nil,
+		waitReady, signalReady, nil, nil,
 	)
 }
 
@@ -98,6 +98,7 @@ func workerGroupWithPool(
 	waitReady <-chan struct{},
 	signalReady chan<- struct{},
 	pool *hashPool,
+	health *turnHealth,
 ) {
 	var signalOnce sync.Once
 	closeSignalReady := func() {
@@ -345,7 +346,7 @@ func workerGroupWithPool(
 
 				sessStarted := time.Now()
 				configDelivered, sessErr := RunSession(ctx, tp, peer, d, localPort,
-					getConf, cc, wid, &credsSnapshot, deviceID, password, stats, allocateTicker.C)
+					getConf, cc, wid, attempt, health, &credsSnapshot, deviceID, password, stats, allocateTicker.C)
 
 				quotaRetry := false
 				fastRetry := false
