@@ -83,6 +83,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.turnplus.app.deploy.BinarySourceMode
+import com.turnplus.app.deploy.DeployMode
 import com.turnplus.app.deploy.DeployState
 import com.turnplus.app.deploy.ManagedServersStore
 import com.turnplus.app.deploy.ManagedVpsServer
@@ -122,6 +123,9 @@ fun DeployScreen(
     val scope = rememberCoroutineScope()
     val store = remember(context) { ManagedServersStore(context) }
     val snackbar = remember { SnackbarHostState() }
+
+    // Аварийный транспорт агента (уровень EMERGENCY_VK): живёт, пока открыт экран деплоя.
+    AdminEmergencyTunnelEffect(context)
 
     val servers by produceState(initialValue = emptyList<ManagedVpsServer>(), store) {
         store.servers().collect { value = it }
@@ -201,14 +205,25 @@ fun DeployScreen(
             if (srv == null) {
                 subView = DeploySubView.LIST
             } else {
-                ServerAdminView(
-                    context = context,
-                    server = srv,
-                    snackbar = snackbar,
-                    onBack = {
-                        subView = if (editingServer != null) DeploySubView.EDITOR else DeploySubView.LIST
-                    },
-                )
+                val goBack = {
+                    subView = if (editingServer != null) DeploySubView.EDITOR else DeploySubView.LIST
+                }
+                if (srv.agentPort > 0) {
+                    // Сервер 0.3.0+: панель управления через HTTPS-агент (службы/Reality/доступы).
+                    ServerAdminAgentView(
+                        context = context,
+                        server = srv,
+                        snackbar = snackbar,
+                        onBack = goBack,
+                    )
+                } else {
+                    ServerAdminView(
+                        context = context,
+                        server = srv,
+                        snackbar = snackbar,
+                        onBack = goBack,
+                    )
+                }
             }
         }
     }
@@ -371,7 +386,7 @@ private fun DeployListView(
                                     Spacer(Modifier.width(6.dp))
                                     Text("Деплой")
                                 }
-                                if (srv.adminCertPin.isNotBlank() && srv.adminApiToken.isNotBlank()) {
+                                if (hasAdminAccess(srv)) {
                                     OutlinedButton(
                                         onClick = { onOpenAdmin(srv) },
                                         modifier = Modifier.weight(1f),
@@ -440,6 +455,7 @@ private fun DeployEditorView(
     }
     var binaryUrl by remember(initialServer.id) { mutableStateOf(initialServer.binaryUrl) }
     var uploadViaPhone by remember(initialServer.id) { mutableStateOf(initialServer.uploadViaPhone) }
+    var deployMode by remember(initialServer.id) { mutableStateOf(initialServer.deployMode) }
 
     var showAdvanced by remember { mutableStateOf(false) }
     var pickedBinaryUri by remember { mutableStateOf<Uri?>(null) }
@@ -500,6 +516,7 @@ private fun DeployEditorView(
         binarySource = binarySource,
         binaryUrl = binaryUrl.trim().ifBlank { ManagedVpsServer.DEFAULT_BINARY_URL },
         uploadViaPhone = uploadViaPhone,
+        deployMode = deployMode,
     )
 
     suspend fun saveAndSync(): ManagedVpsServer {
@@ -869,7 +886,7 @@ private fun DeployEditorView(
                                 BinarySourceMode.LOCAL_FILE -> "файл"
                             }
                             Text(
-                                text = "${sshLogin.ifBlank { "root" }}:${sshPort.ifBlank { "22" }} · $srcLabel · порты ${if (manualPorts) "вручную" else "авто"}",
+                                text = "${sshLogin.ifBlank { "root" }}:${sshPort.ifBlank { "22" }} · $srcLabel · порты ${if (manualPorts) "вручную" else "авто"} · ${deployModeTitle(deployMode)}",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
@@ -1094,12 +1111,52 @@ private fun DeployEditorView(
                 }
             }
 
+            // ─── Пресеты установки ───
+            DeployCard("Режим установки") {
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    FilterChip(
+                        selected = deployMode == DeployMode.COMBO,
+                        onClick = { deployMode = DeployMode.COMBO },
+                        label = { Text("Комбо: TURNPLUS + Reality", maxLines = 1) },
+                    )
+                    FilterChip(
+                        selected = deployMode == DeployMode.TURNPLUS,
+                        onClick = { deployMode = DeployMode.TURNPLUS },
+                        label = { Text("Только TURNPLUS", maxLines = 1) },
+                    )
+                    FilterChip(
+                        selected = deployMode == DeployMode.REALITY,
+                        onClick = { deployMode = DeployMode.REALITY },
+                        label = { Text("Только VLESS Reality", maxLines = 1) },
+                    )
+                }
+                Text(
+                    text = when (deployMode) {
+                        DeployMode.COMBO ->
+                            "turnplus-server (WDTT/DTLS) и Reality (VLESS) ставятся одной установкой — оба доступа сразу."
+                        DeployMode.TURNPLUS ->
+                            "Только turnplus-server: WDTT/DTLS через VK TURN, без Reality."
+                        DeployMode.REALITY ->
+                            "turnplus-agent ставится как лёгкий контроллер (~10 МБ RAM)."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
             // ─── Кнопки действий ───
             Button(
                 onClick = {
                     val hasTypedHashes = vkHashes.isNotBlank()
                     val hasPoolHashes = vkPoolState.calls.isNotEmpty()
-                    if (!hasTypedHashes && !hasPoolHashes) {
+                    if (deployMode == DeployMode.REALITY) {
+                        // Reality не требует VK-звонков: ставим сразу.
+                        startDeploy()
+                    } else if (!hasTypedHashes && !hasPoolHashes) {
                         showGeneratePrompt = true
                     } else {
                         startDeploy()
@@ -1173,7 +1230,7 @@ private fun DeployEditorView(
                     Text("В клиент", maxLines = 1)
                 }
 
-                if (server.adminCertPin.isNotBlank() && server.adminApiToken.isNotBlank()) {
+                if (hasAdminAccess(server)) {
                     OutlinedButton(
                         onClick = { onOpenAdmin(buildCurrentModel()) },
                         modifier = Modifier.weight(1f),
@@ -1351,6 +1408,20 @@ private fun ServerAdminView(
                         modifier = Modifier.padding(12.dp),
                     )
                 }
+            }
+
+            // Сервер без агента (0.2.x): агентские карточки недоступны, экран работает как раньше.
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant,
+            ) {
+                Text(
+                    text = "Установите/обновите сервер, чтобы получить панель управления агентом: службы, Reality/SNI, обновления и единые доступы.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(12.dp),
+                )
             }
 
             val currentVer = info?.version?.takeIf { it.isNotBlank() && it != "?" } ?: server.serverVersion
@@ -1587,7 +1658,7 @@ private fun ServerAdminView(
 }
 
 @Composable
-private fun DeployCard(
+internal fun DeployCard(
     title: String,
     content: @Composable () -> Unit,
 ) {
@@ -1621,6 +1692,17 @@ private fun resolveDisplayName(context: Context, uri: Uri): String {
         }
     }
     return uri.lastPathSegment ?: "file"
+}
+
+/** Доступен ли экран администрирования: старый Admin API (pin+token) или HTTPS-агент (agentPort). */
+private fun hasAdminAccess(server: ManagedVpsServer): Boolean =
+    server.agentPort > 0 || (server.adminCertPin.isNotBlank() && server.adminApiToken.isNotBlank())
+
+/** Короткое название пресета установки для сводок в редакторе. */
+private fun deployModeTitle(mode: DeployMode): String = when (mode) {
+    DeployMode.COMBO -> "комбо"
+    DeployMode.TURNPLUS -> "только TURNPLUS"
+    DeployMode.REALITY -> "только Reality"
 }
 
 private fun formatBytes(bytes: Long): String {
