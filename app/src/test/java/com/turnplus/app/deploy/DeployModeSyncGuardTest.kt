@@ -32,6 +32,9 @@ class DeployModeSyncGuardTest {
         assertEquals(DeployMode.REALITY, DeployMode.fromId("reality"))
         assertEquals(DeployMode.REALITY, DeployMode.fromId("  REALITY "))
         assertEquals(DeployMode.REALITY, DeployMode.fromId(DeployMode.REALITY.id))
-        assertEquals(DeployMode.COMBO, DeployMode.fromId(null))
+        // Пока деплой доступен только в TURNPLUS, неизвестное/пустое значение падает в него,
+        // а не в недоступный COMBO.
+        assertEquals(DeployMode.TURNPLUS, DeployMode.fromId(null))
+        assertEquals(DeployMode.TURNPLUS, DeployMode.fromId("unknown"))
     }
 }

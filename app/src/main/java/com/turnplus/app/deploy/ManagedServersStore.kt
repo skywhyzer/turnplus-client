@@ -46,15 +46,21 @@ enum class BinarySourceMode(val id: String) {
     }
 }
 
-/** Режим деплоя на VPS: комбо-сервис, только turnplus-server или только Reality (Xray). */
+/**
+ * Режим деплоя на VPS: комбо-сервис, только turnplus-server или только Reality (Xray).
+ *
+ * Сейчас деплой доступен только в [TURNPLUS]: [COMBO] и [REALITY] временно скрыты в UI
+ * (см. DeployScreen) до готовности сценариев; значения enum сохранены для совместимости
+ * с уже развёрнутыми серверами и будущего включения.
+ */
 enum class DeployMode(val id: String) {
-    /** turnplus-server + Reality в одном установщике. */
+    /** turnplus-server + Reality в одном установщике. Временно недоступен для деплоя. */
     COMBO("combo"),
 
     /** Только turnplus-server (WDTT/DTLS), без Reality. */
     TURNPLUS("turnplus"),
 
-    /** Только Reality (VLESS) на Xray/sing-box, без turnplus-server. */
+    /** Только Reality (VLESS) на Xray/sing-box, без turnplus-server. Временно недоступен. */
     REALITY("reality"),
     ;
 
@@ -67,7 +73,7 @@ enum class DeployMode(val id: String) {
 
     companion object {
         fun fromId(v: String?): DeployMode =
-            entries.firstOrNull { it.id == v?.trim()?.lowercase() } ?: COMBO
+            entries.firstOrNull { it.id == v?.trim()?.lowercase() } ?: TURNPLUS
     }
 }
 
@@ -111,8 +117,8 @@ data class ManagedVpsServer(
     val agentToken: String = "",
     /** Отпечаток TLS-сертификата агента в формате "sha256/<base64 DER>". */
     val agentCertPin: String = "",
-    /** Выбранный при деплое режим (combo / turnplus / reality). */
-    val deployMode: DeployMode = DeployMode.COMBO,
+    /** Выбранный при деплое режим (combo / turnplus / reality). По умолчанию — только TURNPLUS. */
+    val deployMode: DeployMode = DeployMode.TURNPLUS,
     /** SNI, который Reality-модуль использует для маскировки. */
     val realitySni: String = "",
     /** Публичный ключ Reality (pbk) — не секрет, отдаётся клиентам в ссылке VLESS. */

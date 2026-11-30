@@ -452,7 +452,8 @@ private fun DeployEditorView(
     }
     var binaryUrl by remember(initialServer.id) { mutableStateOf(initialServer.binaryUrl) }
     var uploadViaPhone by remember(initialServer.id) { mutableStateOf(initialServer.uploadViaPhone) }
-    var deployMode by remember(initialServer.id) { mutableStateOf(initialServer.deployMode) }
+    // Деплой временно доступен только в режиме TURNPLUS: COMBO и REALITY скрыты до готовности.
+    var deployMode by remember(initialServer.id) { mutableStateOf(DeployMode.TURNPLUS) }
 
     var showAdvanced by remember { mutableStateOf(false) }
     var pickedBinaryUri by remember { mutableStateOf<Uri?>(null) }
@@ -1130,30 +1131,27 @@ private fun DeployEditorView(
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     FilterChip(
-                        selected = deployMode == DeployMode.COMBO,
-                        onClick = { deployMode = DeployMode.COMBO },
-                        label = { Text("Комбо: TURNPLUS + Reality", maxLines = 1) },
-                    )
-                    FilterChip(
                         selected = deployMode == DeployMode.TURNPLUS,
                         onClick = { deployMode = DeployMode.TURNPLUS },
                         label = { Text("Только TURNPLUS", maxLines = 1) },
                     )
+                    // COMBO и REALITY временно недоступны для деплоя: показываем, но не даём выбрать.
                     FilterChip(
-                        selected = deployMode == DeployMode.REALITY,
-                        onClick = { deployMode = DeployMode.REALITY },
-                        label = { Text("Только VLESS Reality", maxLines = 1) },
+                        selected = false,
+                        enabled = false,
+                        onClick = {},
+                        label = { Text("Комбо: TURNPLUS + Reality — недоступно", maxLines = 1) },
+                    )
+                    FilterChip(
+                        selected = false,
+                        enabled = false,
+                        onClick = {},
+                        label = { Text("Только VLESS Reality — недоступно", maxLines = 1) },
                     )
                 }
                 Text(
-                    text = when (deployMode) {
-                        DeployMode.COMBO ->
-                            "turnplus-server (WDTT/DTLS) и Reality (VLESS) ставятся одной установкой — оба доступа сразу."
-                        DeployMode.TURNPLUS ->
-                            "Только turnplus-server: WDTT/DTLS через VK TURN, без Reality."
-                        DeployMode.REALITY ->
-                            "turnplus-agent ставится как лёгкий контроллер (~10 МБ RAM)."
-                    },
+                    text = "Деплой временно доступен только для turnplus-server (WDTT/DTLS через VK TURN). " +
+                        "Режимы «комбо» и «только Reality» появятся позже.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
