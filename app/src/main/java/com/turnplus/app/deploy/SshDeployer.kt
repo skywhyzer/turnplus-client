@@ -312,6 +312,41 @@ object SshDeployer {
         }
     }
 
+    /** Копирует встроенный в APK бинарник во временный файл и заливает его на VPS. */
+    private fun uploadBundledBinary(context: Context, arch: String, session: Session, tempBinary: File) {
+        context.assets.open("turnplus-server-linux-$arch").use { inp ->
+            FileOutputStream(tempBinary).use { out -> inp.copyTo(out) }
+        }
+        sftpUploadFile(session, tempBinary, "/tmp/turnplus-server")
+    }
+
+    /** Скачивает бинарник по URL в локальный файл (нужно для проверки совместимости). */
+    private fun downloadBinary(url: String, target: File) {
+        val req = Request.Builder().url(url).get().build()
+        downloadHttp.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) error("Ошибка загрузки бинарника: HTTP ${resp.code}")
+            val body = resp.body ?: error("Пустой ответ при загрузке бинарника")
+            FileOutputStream(target).use { out -> body.byteStream().copyTo(out) }
+        }
+    }
+
+    /**
+     * Установщик ставит юнит turnplus-agent во всех режимах, поэтому бинарник без
+     * агентского контракта (v0.4.0+) заведомо не запустится. Проверяем до заливки,
+     * чтобы не получить на VPS «Service turnplus-agent failed to start».
+     */
+    private fun requireAgentCapableBinary(file: File, url: String) {
+        if (BinaryProbe.supportsAgentMode(file)) return
+        error(
+            "Бинарник из $url не поддерживает агентский режим turnplus-agent " +
+                "(нужен v${ManagedVpsServer.BUNDLED_SERVER_VERSION}+). " +
+                "Выберите встроенный бинарник или обновите релиз.",
+        )
+    }
+
+    private fun isDefaultBinaryUrl(url: String, arch: String): Boolean =
+        url.trim() == ManagedVpsServer.DEFAULT_BINARY_URL.replace("{arch}", arch)
+
     /**
      * Полный цикл установки/обновления `turnplus-server` на VPS.
      * Возвращает обновлённый [ManagedVpsServer] с сохранённым `adminCertPin`, `diagKey`,
@@ -378,6 +413,7 @@ object SshDeployer {
 
             var usedBundled = false
             var remoteBinaryUrl = ""
+            val bundledAvailable = hasBundledBinary(appContext, arch)
             when (server.binarySource) {
                 BinarySourceMode.LOCAL_FILE -> {
                     val uri = localBinaryUri ?: error("Выберите файл бинарника turnplus-server на устройстве")
@@ -392,13 +428,9 @@ object SshDeployer {
                 }
 
                 BinarySourceMode.BUNDLED_ASSET -> {
-                    val assetName = "turnplus-server-linux-$arch"
-                    if (hasBundledBinary(appContext, arch)) {
-                        update(0.18f, "Загрузка встроенного $assetName (v${ManagedVpsServer.BUNDLED_SERVER_VERSION}) на VPS...")
-                        appContext.assets.open(assetName).use { inp ->
-                            FileOutputStream(tempBinary).use { out -> inp.copyTo(out) }
-                        }
-                        sftpUploadFile(session, tempBinary, "/tmp/turnplus-server")
+                    if (bundledAvailable) {
+                        update(0.18f, "Загрузка встроенного бинарника (v${ManagedVpsServer.BUNDLED_SERVER_VERSION}) на VPS...")
+                        uploadBundledBinary(appContext, arch, session, tempBinary)
                         usedBundled = true
                     } else {
                         val resolvedUrl = server.binaryUrl.trim()
@@ -406,12 +438,8 @@ object SshDeployer {
                             .replace("{arch}", arch)
                         if (server.uploadViaPhone) {
                             update(0.18f, "Скачивание бинарника ($arch) на телефон...")
-                            val req = Request.Builder().url(resolvedUrl).get().build()
-                            downloadHttp.newCall(req).execute().use { resp ->
-                                if (!resp.isSuccessful) error("Ошибка загрузки бинарника: HTTP ${resp.code}")
-                                val body = resp.body ?: error("Пустой ответ при загрузке бинарника")
-                                FileOutputStream(tempBinary).use { out -> body.byteStream().copyTo(out) }
-                            }
+                            downloadBinary(resolvedUrl, tempBinary)
+                            requireAgentCapableBinary(tempBinary, resolvedUrl)
                             update(0.28f, "Отправка бинарника на VPS по SFTP...")
                             sftpUploadFile(session, tempBinary, "/tmp/turnplus-server")
                         } else {
@@ -423,17 +451,37 @@ object SshDeployer {
                 BinarySourceMode.RELEASE_URL -> {
                     val rawUrl = server.binaryUrl.trim().ifBlank { ManagedVpsServer.DEFAULT_BINARY_URL }
                     val resolvedUrl = rawUrl.replace("{arch}", arch)
-                    if (server.uploadViaPhone) {
+                    // GitHub latest может оказаться старее встроенного: агент появился
+                    // в 0.4.0, а такой бинарник не умеет --agent и уводит
+                    // turnplus-agent в auto-restart, который установщик видит как
+                    // «status=activating». Встроенный бинарник всегда совместим.
+                    val latestVersion = if (bundledAvailable && isDefaultBinaryUrl(resolvedUrl, arch)) {
+                        runCatching { fetchLatestReleaseVersion() }.getOrNull()
+                    } else {
+                        null
+                    }
+                    if (bundledAvailable && latestVersion != null &&
+                        BinaryProbe.isOlderThan(latestVersion, ManagedVpsServer.BUNDLED_SERVER_VERSION)
+                    ) {
+                        AppLogger.warn(
+                            SOURCE,
+                            "GitHub latest v$latestVersion не поддерживает агентский режим — использую встроенный v${ManagedVpsServer.BUNDLED_SERVER_VERSION}",
+                        )
+                        update(
+                            0.18f,
+                            "GitHub latest v$latestVersion несовместим: беру встроенный v${ManagedVpsServer.BUNDLED_SERVER_VERSION}",
+                        )
+                        uploadBundledBinary(appContext, arch, session, tempBinary)
+                        usedBundled = true
+                    } else if (server.uploadViaPhone) {
                         update(0.18f, "Скачивание бинарника ($arch) на телефон...")
-                        val req = Request.Builder().url(resolvedUrl).get().build()
-                        downloadHttp.newCall(req).execute().use { resp ->
-                            if (!resp.isSuccessful) error("Ошибка загрузки бинарника: HTTP ${resp.code}")
-                            val body = resp.body ?: error("Пустой ответ при загрузке бинарника")
-                            FileOutputStream(tempBinary).use { out -> body.byteStream().copyTo(out) }
-                        }
+                        downloadBinary(resolvedUrl, tempBinary)
+                        requireAgentCapableBinary(tempBinary, resolvedUrl)
                         update(0.28f, "Отправка бинарника на VPS по SFTP...")
                         sftpUploadFile(session, tempBinary, "/tmp/turnplus-server")
                     } else {
+                        // VPS скачивает сам — совместимость проверит установщик
+                        // (`binary_supports_agent`) и упадёт с точной причиной.
                         remoteBinaryUrl = resolvedUrl
                     }
                 }
