@@ -17,6 +17,15 @@ import java.net.Inet6Address
  */
 object NetworkDns {
 
+    /**
+     * Физическая сеть телефона (Wi-Fi/мобильная, не VPN) для привязки сокетов прямых
+     * зондов — например, проверки «не режется ли SNI ТСПУ с телефона». null — сети нет.
+     */
+    fun currentUnderlyingNetwork(context: Context): Network? {
+        val cm = context.applicationContext.getSystemService(ConnectivityManager::class.java) ?: return null
+        return underlyingNetwork(cm)
+    }
+
     fun current(context: Context): List<String> {
         val cm = context.applicationContext.getSystemService(ConnectivityManager::class.java) ?: return emptyList()
         val network = underlyingNetwork(cm) ?: return emptyList()
