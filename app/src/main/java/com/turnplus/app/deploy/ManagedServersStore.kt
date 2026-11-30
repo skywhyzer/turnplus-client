@@ -36,8 +36,13 @@ enum class BinarySourceMode(val id: String) {
     ;
 
     companion object {
+        /**
+         * Разбор сохранённого id. Дефолт — [BUNDLED_ASSET]: встроенный в APK бинарник 0.3.0+
+         * поддерживает `--agent` и маркеры установщика; GitHub `releases/latest` может отдавать
+         * старую версию без агента, из-за чего деплой умирает на шаге агента.
+         */
         fun fromId(raw: String?): BinarySourceMode =
-            entries.firstOrNull { it.id == raw } ?: RELEASE_URL
+            entries.firstOrNull { it.id == raw } ?: BUNDLED_ASSET
     }
 }
 
@@ -52,6 +57,13 @@ enum class DeployMode(val id: String) {
     /** Только Reality (VLESS) на Xray/sing-box, без turnplus-server. */
     REALITY("reality"),
     ;
+
+    /**
+     * На VPS установлен turnplus-server (WDTT/DTLS-движок), который клиент может зеркалить
+     * в свой реестр WDTT-серверов. В [REALITY] движка нет — только Reality + агент-контроллер.
+     */
+    val hasWdttEngine: Boolean
+        get() = this != REALITY
 
     companion object {
         fun fromId(v: String?): DeployMode =
@@ -84,7 +96,7 @@ data class ManagedVpsServer(
     val adminApiToken: String = "",
     val adminCertPin: String = "",
     val diagKey: String = "",
-    val binarySource: BinarySourceMode = BinarySourceMode.RELEASE_URL,
+    val binarySource: BinarySourceMode = BinarySourceMode.BUNDLED_ASSET,
     val binaryUrl: String = DEFAULT_BINARY_URL,
     val uploadViaPhone: Boolean = false,
     val clientServerId: String = "",
@@ -168,6 +180,9 @@ class ManagedServersStore(context: Context) {
 
         private fun csvIds(raw: String?): List<String> =
             raw.orEmpty().split(',').map { it.trim() }.filter { it.isNotEmpty() }
+
+        /** Префикс шифротекста [SecureStringStore] (`v1:<b64iv>:<b64ct>`), см. также ServerRegistry. */
+        private const val SECURE_PREFIX = "v1:"
     }
 
     private val appContext = context.applicationContext
@@ -222,8 +237,20 @@ class ManagedServersStore(context: Context) {
         }
     }
 
-    private fun readSecret(prefs: Preferences, key: Preferences.Key<String>): String =
-        secureStore.decrypt(prefs[key]).orEmpty()
+    /**
+     * Чтение секрета: сперва расшифровка (`v1:…`); если значение хранится plaintext без
+     * шифро-префикса (legacy-запись до включения Keystore) — вернуть его как есть, а не пустую
+     * строку (как в [com.turnplus.app.servers.ServerRegistry.readSecret]). Ошибка/невозможность
+     * расшифровки зашифрованного значения по-прежнему даёт пустую строку — секрет не «протекает»
+     * и не превращается в мусор. Совместимо с [putSecret]: тот пишет только `v1:`-шифротекст.
+     */
+    private fun readSecret(prefs: Preferences, key: Preferences.Key<String>): String {
+        val stored = prefs[key]
+        val decrypted = secureStore.decrypt(stored)
+        if (!decrypted.isNullOrEmpty()) return decrypted
+        if (!stored.isNullOrBlank() && !stored.startsWith(SECURE_PREFIX)) return stored
+        return ""
+    }
 
     private fun putSecret(prefs: MutablePreferences, key: Preferences.Key<String>, value: String) {
         if (value.isBlank()) prefs.remove(key) else prefs[key] = secureStore.encrypt(value)

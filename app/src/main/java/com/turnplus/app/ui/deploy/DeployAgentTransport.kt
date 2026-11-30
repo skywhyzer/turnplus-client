@@ -34,11 +34,28 @@ internal const val RAW_TUNNEL_INNER_HOST = "10.70.66.1"
 /** Сколько ждём готовности только что поднятого туннеля перед вызовом агента. */
 private const val TUNNEL_READY_TIMEOUT_MS = 15_000L
 
-/** Внутренний адрес сервера в туннеле по текущему режиму подключения (по умолчанию — WG-путь). */
-internal suspend fun resolveTunnelInnerHost(context: Context): String {
-    val mode = runCatching { AppSettings(context).wdttOverrideParams().connectionMode }
+/**
+ * Внутренний адрес сервера в туннеле по текущему режиму подключения (см. [tunnelInnerHostFor]).
+ * null — в этом режиме туннельного внутреннего адреса нет: в SOCKS (локальный SOCKS5 без
+ * VpnService/TUN) адреса 10.66.66.1/10.70.66.1 недостижимы, и TUNNEL-маршрут лишь тратил бы
+ * 8-секундный connect-таймаут [ServerAdminClient] перед переходом на DIRECT (C12).
+ */
+internal suspend fun resolveTunnelInnerHost(context: Context): String? =
+    tunnelInnerHostFor(currentWdttConnectionMode(context))
+
+/** Текущий режим подключения WDTT из настроек; безопасный дефолт [WdttConnectionMode.VPN] при ошибке чтения. */
+private suspend fun currentWdttConnectionMode(context: Context): WdttConnectionMode =
+    runCatching { AppSettings(context).wdttOverrideParams().connectionMode }
         .getOrDefault(WdttConnectionMode.VPN)
-    return if (mode == WdttConnectionMode.RAW_TUNNEL) RAW_TUNNEL_INNER_HOST else WG_TUNNEL_INNER_HOST
+
+/**
+ * Чистое отображение режима подключения на внутренний адрес VPS в туннеле:
+ * VPN → WG-адрес, RAW_TUNNEL → Raw-адрес, SOCKS → null (туннельного адреса в этом режиме нет).
+ */
+internal fun tunnelInnerHostFor(mode: WdttConnectionMode): String? = when (mode) {
+    WdttConnectionMode.VPN -> WG_TUNNEL_INNER_HOST
+    WdttConnectionMode.RAW_TUNNEL -> RAW_TUNNEL_INNER_HOST
+    WdttConnectionMode.SOCKS -> null
 }
 
 /** Туннель реально работает (состояние движка [EngineState.Connected]). */
@@ -54,8 +71,9 @@ private fun isTunnelStarting(): Boolean = runCatching {
 /**
  * Собирает [AgentCallContext] для экрана администрирования сервера:
  * - `tunnelInnerHost` — только если активный туннель поднят именно до этого сервера
- *   (активный WDTT-сервер совпадает с `server.clientServerId`);
- * - `canElevateTunnel` — туннель не активен вовсе, у сервера есть VK-хеш и запись в клиенте.
+ *   (активный WDTT-сервер совпадает с `server.clientServerId`) и режим даёт внутренний адрес;
+ * - `canElevateTunnel` — туннеля нет, режим поддерживает туннельный адрес, у сервера есть VK-хеш
+ *   и запись в клиенте. В SOCKS аварийный канал тоже не предлагается: он вернул бы null-адрес (C12).
  */
 internal suspend fun buildAgentCallContext(context: Context, server: ManagedVpsServer): AgentCallContext {
     val targetId = server.clientServerId
@@ -65,12 +83,9 @@ internal suspend fun buildAgentCallContext(context: Context, server: ManagedVpsS
         targetId.isNotBlank() &&
         active?.mode == AppMode.WDTT &&
         active.serverId == targetId
-    val innerHost = if (tunnelToThisServer) {
-        runCatching { resolveTunnelInnerHost(context) }.getOrNull()
-    } else {
-        null
-    }
-    val canElevate = !tunnelConnected && !isTunnelStarting() &&
+    val tunnelHost = tunnelInnerHostFor(currentWdttConnectionMode(context))
+    val innerHost = if (tunnelToThisServer) tunnelHost else null
+    val canElevate = tunnelHost != null && !tunnelConnected && !isTunnelStarting() &&
         targetId.isNotBlank() && server.vkHashes.isNotBlank()
     return AgentCallContext(tunnelInnerHost = innerHost, canElevateTunnel = canElevate)
 }
@@ -89,6 +104,8 @@ internal suspend fun openTemporaryTunnelForAdmin(
     val appContext = context.applicationContext
     val targetId = server.clientServerId
     if (targetId.isBlank()) return@runCatching null
+    // SOCKS: внутреннего адреса в туннеле нет — поднимать туннель ради доступа к агенту бессмысленно (C12).
+    if (tunnelInnerHostFor(currentWdttConnectionMode(appContext)) == null) return@runCatching null
 
     if (isTunnelConnected()) {
         val active = runCatching { ConnectionManager.readActiveSelection(appContext) }.getOrNull()

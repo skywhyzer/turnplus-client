@@ -338,6 +338,10 @@ object SshDeployer {
 
         var session: Session? = null
         val tempBinary = File(appContext.cacheDir, "turnplus-server-upload.bin")
+        // C2: снапшот распознанных маркеров установщика (пины/agentPort/версия/Reality) и признак
+        // того, что полный результат уже записан в стор, — нужны в catch для частичного сохранения.
+        var recognized: ManagedVpsServer? = null
+        var fullSaveDone = false
         try {
             val ownerPass = inputServer.ownerPassword.ifBlank { generateOwnerPassword() }
             val adminToken = inputServer.adminApiToken.ifBlank { generateTokenHex() }
@@ -516,19 +520,12 @@ object SshDeployer {
                 }
             }
 
-            if (cancelled) error("Операция отменена")
-            if (!deployOk || exitCode != 0) {
-                val reason = scriptError.ifBlank {
-                    fullOut.lineSequence().lastOrNull { it.isNotBlank() } ?: "Код выхода $exitCode"
-                }
-                error("Деплой не завершился: $reason")
-            }
-
+            // C2: маркеры установщика уже распознаны — фиксируем снапшот ДО проверок и пост-шагов,
+            // чтобы при исключении сохранить распознанное на телефоне (сервер на VPS уже жив).
             val finalVersion = deployedVersion.ifBlank {
                 if (usedBundled) ManagedVpsServer.BUNDLED_SERVER_VERSION else server.serverVersion
             }
-            val resolvedCountry = server.countryCode.ifBlank { GeoIpResolver.resolveCountryCode(server.host) }
-            var updated = server.copy(
+            val deployed = server.copy(
                 dtlsPort = dtlsPort,
                 wgPort = wgPort,
                 directPort = directPort,
@@ -542,9 +539,6 @@ object SshDeployer {
                     else -> server.binarySource
                 },
                 serverVersion = finalVersion,
-                countryCode = resolvedCountry,
-                lastDeployedAt = System.currentTimeMillis(),
-                lastDeployStatus = "Активен",
                 agentPort = if (agentPortSeen) agentPortMarker else server.agentPort,
                 agentToken = agentToken,
                 agentCertPin = agentPinMarker.ifBlank { server.agentCertPin },
@@ -557,14 +551,40 @@ object SshDeployer {
                 realityPublicKey = realityPbkMarker.ifBlank { server.realityPublicKey },
                 realityShortId = realitySidMarker.ifBlank { server.realityShortId },
             )
+            recognized = deployed
 
-            if (alsoAddToClient) {
-                update(0.99f, "Добавление сервера в клиент...")
-                val clientId = syncToClientRegistry(appContext, updated)
-                updated = updated.copy(clientServerId = clientId)
+            if (cancelled) error("Операция отменена")
+            if (!deployOk || exitCode != 0) {
+                val reason = scriptError.ifBlank {
+                    fullOut.lineSequence().lastOrNull { it.isNotBlank() } ?: "Код выхода $exitCode"
+                }
+                error("Деплой не завершился: $reason")
             }
 
+            val resolvedCountry = deployed.countryCode.ifBlank { GeoIpResolver.resolveCountryCode(server.host) }
+            var updated = deployed.copy(
+                countryCode = resolvedCountry,
+                lastDeployedAt = System.currentTimeMillis(),
+                lastDeployStatus = "Активен",
+            )
+            // C3: сначала фиксируем результат деплоя в сторе (пины/agentPort/версия/Reality-параметры),
+            // затем зеркалим сервер в реестр клиента — иначе исключение в синке теряло запись целиком.
             updated = store.upsert(updated)
+            fullSaveDone = true
+
+            if (alsoAddToClient) {
+                // В REALITY syncToClientRegistry — no-op (WDTT-движка на VPS нет), шаг прогресса
+                // не должен обещать «добавление в клиент», которого не будет.
+                update(
+                    0.99f,
+                    if (updated.deployMode.hasWdttEngine) "Добавление сервера в клиент..."
+                    else "Публикация VLESS-доступа...",
+                )
+                val clientId = syncToClientRegistry(appContext, updated)
+                if (clientId.isNotBlank() && clientId != updated.clientServerId) {
+                    updated = store.upsert(updated.copy(clientServerId = clientId))
+                }
+            }
             _state.value = DeployState(
                 isRunning = false,
                 activeServerId = updated.id,
@@ -576,6 +596,19 @@ object SshDeployer {
             Result.success(updated)
         } catch (e: Exception) {
             val msg = e.message ?: "Ошибка SSH-деплоя"
+            // C2: деплой упал уже после того, как маркеры установщика распознаны (сервер на VPS
+            // установлен/перезапущен) — сохраняем пины/agentPort/версию/Reality-параметры, чтобы
+            // запись на телефоне не осталась пустой. Сохранение не должно маскировать исходную
+            // ошибку: оно в runCatching, а сама ошибка пробрасывается как раньше.
+            if (!fullSaveDone) {
+                recognized?.let { partial ->
+                    runCatching {
+                        store.upsert(partial.copy(lastDeployStatus = "Ошибка деплоя: ${msg.take(160)}"))
+                    }.onFailure {
+                        AppLogger.error(SOURCE, "Не удалось сохранить частичные данные деплоя: ${it.message}")
+                    }
+                }
+            }
             AppLogger.error(SOURCE, "Ошибка деплоя: $msg")
             _state.value = DeployState(
                 isRunning = false,
@@ -665,8 +698,16 @@ object SshDeployer {
             }
         }
 
-    /** Добавляет или обновляет развёрнутый VPS как WDTT-сервер в клиенте и делает его активным. */
+    /**
+     * Добавляет или обновляет развёрнутый VPS как WDTT-сервер в клиенте и делает его активным.
+     * В режиме [DeployMode.REALITY] на VPS нет WDTT-движка (только Reality + агент-контроллер):
+     * WDTT-сервер не создаётся, режим и активный сервер клиента не переключаются (C4) —
+     * возвращается прежний `clientServerId`.
+     */
     suspend fun syncToClientRegistry(context: Context, server: ManagedVpsServer): String {
+        // C4: в REALITY-режиме WDTT-сервер на :56000 не существует — он был бы мёртвой записью,
+        // а принудительный setAppMode(WDTT)/setSelectedWdttServerId ломал бы рабочее подключение.
+        if (!server.deployMode.hasWdttEngine) return server.clientServerId
         val appContext = context.applicationContext
         val registry = ServerRegistry(appContext)
         val settings = AppSettings(appContext)
