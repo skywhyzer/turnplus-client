@@ -244,6 +244,17 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
     /** JNI-стоп libwg-go уже выполнен для текущей сессии (ровно один раз). */
     private val stopDone = AtomicBoolean(true)
 
+    /**
+     * WG-транспорт реально поднимался в этом процессе. Ленивая инициализация [wgBackend]
+     * грузит libwg-go.so в момент первого вызова: «стоп на всякий случай» из сессии, где WG
+     * не стартовал (например, Raw TUN), НЕ должен грузить Go-рантайм в teardown —
+     * диагностирован SIGSEGV (signal 11) при последующем старте libbox (VLESS) в том же
+     * процессе: logcat 30.11 14:06:56 «raw-tun stopped» → «Load libwg-go.so» → 14:07:23
+     * «exited due to signal 11» после подключения sing-box.
+     */
+    @Volatile
+    private var wgEverStarted = false
+
     /** Отложенный старт транспорта (WireGuard/RAW) из парсера stdout — гасится в stop(). */
     private var transportStartJob: Job? = null
 
@@ -1218,6 +1229,10 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
             try {
                 // stop() уже прошёл — отложенный старт не должен входить в JNI libwg-go.
                 if (!running || stopEpoch.get() != sessionEpoch) return@launch
+                // Фиксируем ДО входа в JNI: ленивая загрузка libwg-go.so при первом
+                // обращении обязана происходить только на пути СТАРТА — все teardown-гварды
+                // (internalStop/handleReconnectFailed/await) по этому флагу не грузят рантайм.
+                wgEverStarted = true
                 wgHelperOnJniThread().startTunnel(
                     configStr,
                     tunParams,
@@ -1718,8 +1733,9 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
                             } else {
                                 RawTunEngine.prepareForReconnect()
                             }
-                        } else if (params.connectionMode == WdttConnectionMode.VPN) {
+                        } else if (params.connectionMode == WdttConnectionMode.VPN && wgEverStarted) {
                             // Упрощение: WG не сохраняем — старт поднимет из нового конфига.
+                            // wgEverStarted: не входить в JNI (ленивая загрузка .so), если WG не поднимался.
                             wgHelperOnJniThread().stopTunnel()
                         }
                     }
@@ -1757,7 +1773,9 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
         transportRestartInProgress = false
         emitLog("reconnect_fail", "❌ Переподключение не удалось: $reason", 99, isError = true)
         scope.launch {
-            runCatching { wgHelperOnJniThread().stopTunnel() }
+            // wgEverStarted: если WG не поднимался — его «стоп» лишь лениво загрузил бы
+            // libwg-go.so в момент отказа переподключения (см. комментарий у флага).
+            if (wgEverStarted) runCatching { wgHelperOnJniThread().stopTunnel() }
             internalStop(failure = EngineState.Failed("Переподключение не удалось: $reason"))
         }
     }
@@ -1801,6 +1819,12 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
     private suspend fun awaitWireGuardReady(timeoutMs: Long = 20_000L) {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
+            // Транспорт поднимается асинхронно: не трогаем libwg-go до его реального старта,
+            // иначе первый watchdog-опрос лениво загрузил бы .so (не путь старта).
+            if (!wgEverStarted) {
+                delay(100)
+                continue
+            }
             when (wgHelperOnJniThread().watchdogState()) {
                 WgTunnelHelper.WatchdogState.UP,
                 WgTunnelHelper.WatchdogState.DISABLED_BY_EMPTY_WHITELIST -> return
@@ -1881,8 +1905,10 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
                 }
                 // JNI-стоп libwg-go — ровно один раз на сессию и только на выделенном
                 // потоке: повторные stop() (STOP-интент, onDestroy-cleanup, отзыв VPN)
-                // не дублируют вход в Go-рантайм.
-                if (stopDone.compareAndSet(false, true)) {
+                // не дублируют вход в Go-рантайм. Только если WG реально поднимался:
+                // иначе первый же вызов лениво загрузил бы libwg-go.so посреди teardown
+                // (диагностированный краш: Raw-сессия → stop грузит .so → старт libbox → SIGSEGV).
+                if (wgEverStarted && stopDone.compareAndSet(false, true)) {
                     runCatching { wgHelperOnJniThread().stopTunnel() }
                 }
             }
