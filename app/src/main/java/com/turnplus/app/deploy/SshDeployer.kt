@@ -42,6 +42,80 @@ data class DeployState(
 )
 
 /**
+ * Разобранный маркер установщика `turnplus-deploy.sh` (одна строка вывода).
+ * Старые маркеры (PROGRESS/ADMIN_PIN/DIAG_KEY/VERSION/ERROR/DEPLOY_OK) сохранены как есть,
+ * новые (AGENT_PORT, AGENT_PIN, MODE, REALITY_...) добавлены для серверов 0.3.0+.
+ */
+sealed interface DeployMarker {
+    data class Progress(val frac: Float, val label: String) : DeployMarker
+    data class AdminPin(val pin: String) : DeployMarker
+    data class DiagKey(val dk: String) : DeployMarker
+    data class Version(val version: String) : DeployMarker
+    data class AgentPort(val port: Int) : DeployMarker
+    data class AgentPin(val pin: String) : DeployMarker
+    data class Mode(val mode: String) : DeployMarker
+    data class RealitySni(val sni: String) : DeployMarker
+    data class RealityPubKey(val pbk: String) : DeployMarker
+    data class RealityShortId(val sid: String) : DeployMarker
+    data class ScriptError(val msg: String) : DeployMarker
+    object DeployOk : DeployMarker
+    object UninstallOk : DeployMarker
+}
+
+/**
+ * Разбирает одну строку вывода установщика в [DeployMarker].
+ * Чистая функция (без побочных эффектов) — пригодна для юнит-тестов.
+ * Возвращает `null` для всех прочих строк (обычный лог скрипта).
+ */
+fun parseDeployMarkerLine(line: String): DeployMarker? {
+    val raw = line.trim()
+    if (raw.isEmpty()) return null
+    return when {
+        raw == "TURNPLUS_DEPLOY_OK" -> DeployMarker.DeployOk
+        raw == "TURNPLUS_UNINSTALL_OK" -> DeployMarker.UninstallOk
+        raw.startsWith("TURNPLUS_PROGRESS|") -> {
+            val parts = raw.split('|', limit = 3)
+            DeployMarker.Progress(
+                frac = parts.getOrNull(1)?.toFloatOrNull() ?: 0.5f,
+                label = parts.getOrNull(2).orEmpty(),
+            )
+        }
+
+        raw.startsWith("TURNPLUS_ADMIN_PIN|") ->
+            DeployMarker.AdminPin(raw.removePrefix("TURNPLUS_ADMIN_PIN|").trim())
+
+        raw.startsWith("TURNPLUS_DIAG_KEY|") ->
+            DeployMarker.DiagKey(raw.removePrefix("TURNPLUS_DIAG_KEY|").trim())
+
+        raw.startsWith("TURNPLUS_VERSION|") ->
+            DeployMarker.Version(raw.removePrefix("TURNPLUS_VERSION|").trim())
+
+        raw.startsWith("TURNPLUS_ERROR|") ->
+            DeployMarker.ScriptError(raw.removePrefix("TURNPLUS_ERROR|").trim())
+
+        raw.startsWith("TURNPLUS_AGENT_PORT|") ->
+            raw.removePrefix("TURNPLUS_AGENT_PORT|").trim().toIntOrNull()?.let { DeployMarker.AgentPort(it) }
+
+        raw.startsWith("TURNPLUS_AGENT_PIN|") ->
+            DeployMarker.AgentPin(raw.removePrefix("TURNPLUS_AGENT_PIN|").trim())
+
+        raw.startsWith("TURNPLUS_MODE|") ->
+            DeployMarker.Mode(raw.removePrefix("TURNPLUS_MODE|").trim().lowercase())
+
+        raw.startsWith("TURNPLUS_REALITY_SNI|") ->
+            DeployMarker.RealitySni(raw.removePrefix("TURNPLUS_REALITY_SNI|").trim())
+
+        raw.startsWith("TURNPLUS_REALITY_PUBKEY|") ->
+            DeployMarker.RealityPubKey(raw.removePrefix("TURNPLUS_REALITY_PUBKEY|").trim())
+
+        raw.startsWith("TURNPLUS_REALITY_SHORTID|") ->
+            DeployMarker.RealityShortId(raw.removePrefix("TURNPLUS_REALITY_SHORTID|").trim())
+
+        else -> null
+    }
+}
+
+/**
  * Управляет деплоем, проверкой статуса и удалением `turnplus-server` на VPS по SSH/SFTP,
  * а также добавлением развёрнутого сервера в реестр клиента (`ServerRegistry`).
  */
@@ -241,7 +315,10 @@ object SshDeployer {
     /**
      * Полный цикл установки/обновления `turnplus-server` на VPS.
      * Возвращает обновлённый [ManagedVpsServer] с сохранённым `adminCertPin`, `diagKey`,
-     * `adminApiToken` и сгенерированным (если был пустым) `ownerPassword`.
+     * `adminApiToken`, сгенерированным (если был пустым) `ownerPassword` и `agentToken`,
+     * а также данными агента/Reality из маркеров установщика 0.3.0+
+     * (`agentPort`, `agentCertPin`, `deployMode`, `realitySni`, `realityPublicKey`, `realityShortId`).
+     * Старые серверы новых маркеров не печатают — их поля остаются прежними (агент недоступен).
      */
     suspend fun deployServer(
         context: Context,
@@ -264,10 +341,12 @@ object SshDeployer {
         try {
             val ownerPass = inputServer.ownerPassword.ifBlank { generateOwnerPassword() }
             val adminToken = inputServer.adminApiToken.ifBlank { generateTokenHex() }
+            val agentToken = inputServer.agentToken.ifBlank { generateTokenHex() }
             var server = store.upsert(
                 inputServer.copy(
                     ownerPassword = ownerPass,
                     adminApiToken = adminToken,
+                    agentToken = agentToken,
                 ),
             )
 
@@ -291,6 +370,7 @@ object SshDeployer {
             sftpUploadBytes(session, scriptBytes, "/tmp/turnplus-deploy.sh")
             sftpUploadBytes(session, adminToken.toByteArray(Charsets.UTF_8), "/tmp/turnplus-admin.token")
             sftpUploadBytes(session, ownerPass.toByteArray(Charsets.UTF_8), "/tmp/turnplus-main.password")
+            sftpUploadBytes(session, agentToken.toByteArray(Charsets.UTF_8), "/tmp/turnplus-agent.token")
 
             var usedBundled = false
             var remoteBinaryUrl = ""
@@ -368,6 +448,7 @@ object SshDeployer {
             val firstVkHash = normalizeVkHashes(server.vkHashes).split(',').firstOrNull().orEmpty()
 
             val envParts = buildList {
+                add("TURNPLUS_MODE=${server.deployMode.id}")
                 add("TURNPLUS_DTLS_PORT=$dtlsPort")
                 add("TURNPLUS_WG_PORT=$wgPort")
                 add("TURNPLUS_DIRECT_PORT=$directPort")
@@ -387,45 +468,49 @@ object SshDeployer {
             var deployedVersion = ""
             var deployOk = false
             var scriptError = ""
+            var agentPortMarker = 0
+            var agentPortSeen = false
+            var agentPinMarker = ""
+            var deployModeMarker = ""
+            var realitySniMarker = ""
+            var realityPbkMarker = ""
+            var realitySidMarker = ""
 
             val cmd = buildRootCommand(
                 server,
-                "chmod 600 /tmp/turnplus-admin.token /tmp/turnplus-main.password && chmod +x /tmp/turnplus-deploy.sh && env $envParts bash /tmp/turnplus-deploy.sh install",
+                "chmod 600 /tmp/turnplus-admin.token /tmp/turnplus-main.password /tmp/turnplus-agent.token && chmod +x /tmp/turnplus-deploy.sh && env $envParts bash /tmp/turnplus-deploy.sh install",
             )
             val (exitCode, fullOut) = execSsh(session, cmd) { line ->
-                when {
-                    line.startsWith("TURNPLUS_PROGRESS|") -> {
-                        val p = line.split('|', limit = 3)
-                        val frac = p.getOrNull(1)?.toFloatOrNull() ?: 0.5f
-                        val label = p.getOrNull(2).orEmpty()
+                when (val marker = parseDeployMarkerLine(line)) {
+                    is DeployMarker.Progress -> {
                         // Масштабируем 0..1 скрипта в 0.32..0.98 общего прогресса
-                        val mapped = 0.32f + frac * 0.66f
-                        _state.value = _state.value.copy(progress = mapped, step = label)
-                        if (label.isNotBlank()) AppLogger.info(SOURCE, label)
+                        val mapped = 0.32f + marker.frac * 0.66f
+                        _state.value = _state.value.copy(progress = mapped, step = marker.label)
+                        if (marker.label.isNotBlank()) AppLogger.info(SOURCE, marker.label)
                     }
 
-                    line.startsWith("TURNPLUS_ADMIN_PIN|") -> {
-                        adminPin = line.removePrefix("TURNPLUS_ADMIN_PIN|").trim()
+                    is DeployMarker.AdminPin -> adminPin = marker.pin
+                    is DeployMarker.DiagKey -> diagKey = marker.dk
+                    is DeployMarker.Version -> deployedVersion = marker.version
+                    is DeployMarker.AgentPort -> {
+                        agentPortMarker = marker.port
+                        agentPortSeen = true
+                    }
+                    is DeployMarker.AgentPin -> agentPinMarker = marker.pin
+                    is DeployMarker.Mode -> deployModeMarker = marker.mode
+                    is DeployMarker.RealitySni -> realitySniMarker = marker.sni
+                    is DeployMarker.RealityPubKey -> realityPbkMarker = marker.pbk
+                    is DeployMarker.RealityShortId -> realitySidMarker = marker.sid
+
+                    is DeployMarker.ScriptError -> {
+                        scriptError = marker.msg
+                        AppLogger.error(SOURCE, marker.msg)
                     }
 
-                    line.startsWith("TURNPLUS_DIAG_KEY|") -> {
-                        diagKey = line.removePrefix("TURNPLUS_DIAG_KEY|").trim()
-                    }
+                    DeployMarker.DeployOk -> deployOk = true
+                    DeployMarker.UninstallOk -> Unit
 
-                    line.startsWith("TURNPLUS_VERSION|") -> {
-                        deployedVersion = line.removePrefix("TURNPLUS_VERSION|").trim()
-                    }
-
-                    line.startsWith("TURNPLUS_ERROR|") -> {
-                        scriptError = line.removePrefix("TURNPLUS_ERROR|").trim()
-                        AppLogger.error(SOURCE, scriptError)
-                    }
-
-                    line.trim() == "TURNPLUS_DEPLOY_OK" -> {
-                        deployOk = true
-                    }
-
-                    line.isNotBlank() && !line.contains("token") && !line.contains("password") -> {
+                    null -> if (line.isNotBlank() && !line.contains("token") && !line.contains("password")) {
                         AppLogger.debug(SOURCE, line)
                     }
                 }
@@ -460,6 +545,17 @@ object SshDeployer {
                 countryCode = resolvedCountry,
                 lastDeployedAt = System.currentTimeMillis(),
                 lastDeployStatus = "Активен",
+                agentPort = if (agentPortSeen) agentPortMarker else server.agentPort,
+                agentToken = agentToken,
+                agentCertPin = agentPinMarker.ifBlank { server.agentCertPin },
+                deployMode = if (deployModeMarker.isBlank()) {
+                    server.deployMode
+                } else {
+                    DeployMode.entries.firstOrNull { it.id == deployModeMarker } ?: server.deployMode
+                },
+                realitySni = realitySniMarker.ifBlank { server.realitySni },
+                realityPublicKey = realityPbkMarker.ifBlank { server.realityPublicKey },
+                realityShortId = realitySidMarker.ifBlank { server.realityShortId },
             )
 
             if (alsoAddToClient) {

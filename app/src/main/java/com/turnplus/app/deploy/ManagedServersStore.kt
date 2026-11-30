@@ -41,6 +41,24 @@ enum class BinarySourceMode(val id: String) {
     }
 }
 
+/** Режим деплоя на VPS: комбо-сервис, только turnplus-server или только Reality (Xray). */
+enum class DeployMode(val id: String) {
+    /** turnplus-server + Reality в одном установщике. */
+    COMBO("combo"),
+
+    /** Только turnplus-server (WDTT/DTLS), без Reality. */
+    TURNPLUS("turnplus"),
+
+    /** Только Reality (VLESS) на Xray/sing-box, без turnplus-server. */
+    REALITY("reality"),
+    ;
+
+    companion object {
+        fun fromId(v: String?): DeployMode =
+            entries.firstOrNull { it.id == v?.trim()?.lowercase() } ?: COMBO
+    }
+}
+
 /** Описание собственного VPS-сервера для SSH-деплоя и управления через Admin API. */
 data class ManagedVpsServer(
     val id: String = "",
@@ -74,9 +92,24 @@ data class ManagedVpsServer(
     val countryCode: String = "",
     val lastDeployedAt: Long = 0L,
     val lastDeployStatus: String = "",
+    // --- Агент turnplus-agent (сервер 0.3.0+): HTTPS API на agentPort, TLS-пин agentCertPin. ---
+    /** Порт HTTPS-агента; 0 = агент не деплоился (сервер «старый», управление только через adminPort). */
+    val agentPort: Int = 0,
+    /** Bearer-токен агента (шифруется через [com.turnplus.core.security.SecureStringStore]). */
+    val agentToken: String = "",
+    /** Отпечаток TLS-сертификата агента в формате "sha256/<base64 DER>". */
+    val agentCertPin: String = "",
+    /** Выбранный при деплое режим (combo / turnplus / reality). */
+    val deployMode: DeployMode = DeployMode.COMBO,
+    /** SNI, который Reality-модуль использует для маскировки. */
+    val realitySni: String = "",
+    /** Публичный ключ Reality (pbk) — не секрет, отдаётся клиентам в ссылке VLESS. */
+    val realityPublicKey: String = "",
+    /** Short ID Reality (sid). */
+    val realityShortId: String = "",
 ) {
     companion object {
-        const val BUNDLED_SERVER_VERSION = "0.2.0"
+        const val BUNDLED_SERVER_VERSION = "0.3.0"
         const val DEFAULT_BINARY_URL =
             "https://github.com/skywhyzer/turnplus-server/releases/latest/download/turnplus-server-linux-{arch}"
     }
@@ -125,6 +158,13 @@ class ManagedServersStore(context: Context) {
         private fun countryCodeKey(id: String) = stringPreferencesKey("vps_country_code_$id")
         private fun lastDeployedKey(id: String) = longPreferencesKey("vps_last_deployed_$id")
         private fun lastStatusKey(id: String) = stringPreferencesKey("vps_last_status_$id")
+        private fun agentPortKey(id: String) = intPreferencesKey("vps_agent_port_$id")
+        private fun agentTokenKey(id: String) = stringPreferencesKey("vps_agent_token_$id")
+        private fun agentPinKey(id: String) = stringPreferencesKey("vps_agent_pin_$id")
+        private fun deployModeKey(id: String) = stringPreferencesKey("vps_deploy_mode_$id")
+        private fun realitySniKey(id: String) = stringPreferencesKey("vps_reality_sni_$id")
+        private fun realityPbkKey(id: String) = stringPreferencesKey("vps_reality_pbk_$id")
+        private fun realitySidKey(id: String) = stringPreferencesKey("vps_reality_sid_$id")
 
         private fun csvIds(raw: String?): List<String> =
             raw.orEmpty().split(',').map { it.trim() }.filter { it.isNotEmpty() }
@@ -168,10 +208,13 @@ class ManagedServersStore(context: Context) {
                 ownerPassKey(id), vkHashesKey(id), dns1Key(id), dns2Key(id),
                 adminTokenKey(id), adminPinKey(id), diagKeyKey(id),
                 binSourceKey(id), binUrlKey(id), clientServerIdKey(id), serverVersionKey(id), countryCodeKey(id), lastStatusKey(id),
+                agentTokenKey(id), agentPinKey(id), deployModeKey(id),
+                realitySniKey(id), realityPbkKey(id), realitySidKey(id),
             ).forEach { prefs.remove(it) }
             listOf(
                 sshPortKey(id), dtlsPortKey(id), wgPortKey(id),
                 directPortKey(id), rawPortKey(id), adminPortKey(id),
+                agentPortKey(id),
             ).forEach { prefs.remove(it) }
             listOf(sshUseKeyKey(id), manualPortsKey(id), uploadViaPhoneKey(id))
                 .forEach { prefs.remove(it) }
@@ -219,6 +262,13 @@ class ManagedServersStore(context: Context) {
         countryCode = prefs[countryCodeKey(id)] ?: "",
         lastDeployedAt = prefs[lastDeployedKey(id)] ?: 0L,
         lastDeployStatus = prefs[lastStatusKey(id)] ?: "",
+        agentPort = prefs[agentPortKey(id)] ?: 0,
+        agentToken = readSecret(prefs, agentTokenKey(id)),
+        agentCertPin = prefs[agentPinKey(id)] ?: "",
+        deployMode = DeployMode.fromId(prefs[deployModeKey(id)]),
+        realitySni = prefs[realitySniKey(id)] ?: "",
+        realityPublicKey = prefs[realityPbkKey(id)] ?: "",
+        realityShortId = prefs[realitySidKey(id)] ?: "",
     )
 
     private fun putFields(prefs: MutablePreferences, id: String, s: ManagedVpsServer) {
@@ -252,5 +302,12 @@ class ManagedServersStore(context: Context) {
         prefs[countryCodeKey(id)] = s.countryCode.uppercase()
         prefs[lastDeployedKey(id)] = s.lastDeployedAt
         prefs[lastStatusKey(id)] = s.lastDeployStatus
+        prefs[agentPortKey(id)] = s.agentPort
+        putSecret(prefs, agentTokenKey(id), s.agentToken)
+        prefs[agentPinKey(id)] = s.agentCertPin
+        prefs[deployModeKey(id)] = s.deployMode.id
+        prefs[realitySniKey(id)] = s.realitySni
+        prefs[realityPbkKey(id)] = s.realityPublicKey
+        prefs[realitySidKey(id)] = s.realityShortId
     }
 }
