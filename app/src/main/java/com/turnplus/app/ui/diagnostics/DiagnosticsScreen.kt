@@ -82,6 +82,7 @@ import com.turnplus.core.engine.TestOutcome
 import com.turnplus.core.model.AppMode
 import com.turnplus.core.model.ProxyProtocol
 import com.turnplus.core.model.ServerEntry
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -111,8 +112,8 @@ fun DiagnosticsScreen(
     var diagRunning by remember { mutableStateOf(false) }
     var batchRunning by remember { mutableStateOf(false) }
     var batchResults by remember { mutableStateOf<Map<String, LatencyResult>>(emptyMap()) }
-    var lastBatchAt by remember { mutableStateOf<Long?>(null) }
-    var showReportDialog by remember { mutableStateOf(false) }
+    var lastBatchAt by rememberSaveable { mutableStateOf<Long?>(null) }
+    var showReportDialog by rememberSaveable { mutableStateOf(false) }
 
     fun runConnectionDiagnostics() {
         if (diagRunning) return
@@ -120,6 +121,11 @@ fun DiagnosticsScreen(
         scope.launch {
             try {
                 ConnectionDiagnosticsRunner.runSelectedDiagnostics(context)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // Раньше исключение роняло приложение, а прогресс оставался «застрявшим».
+                snackbarHostState.showSnackbar(e.message ?: "Не удалось выполнить диагностику")
             } finally {
                 diagRunning = false
             }
@@ -133,6 +139,10 @@ fun DiagnosticsScreen(
             try {
                 batchResults = ConnectionManager.testAll(context)
                 lastBatchAt = System.currentTimeMillis()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                snackbarHostState.showSnackbar(e.message ?: "Не удалось проверить серверы")
             } finally {
                 batchRunning = false
             }
@@ -369,14 +379,16 @@ private fun ConnectionDiagTabContent(
                 }
             }
         } else {
-            if (!snapshot.running && snapshot.verdictTitle.isNotBlank()) {
+            // Ориентируемся на локальный флаг запуска: если прогон отменён уходом с экрана,
+            // в снапшоте остаётся running = true и индикаторы «крутились» бы вечно.
+            if (!running && snapshot.verdictTitle.isNotBlank()) {
                 item(key = "diag_verdict") {
                     VerdictCard(snapshot = snapshot, onOpenReport = onOpenReport)
                 }
             }
 
             items(snapshot.steps, key = { it.id }) { step ->
-                DiagStepCard(step = step)
+                DiagStepCard(step = step, active = running)
             }
         }
     }
@@ -450,8 +462,14 @@ private fun VerdictCard(
 }
 
 @Composable
-private fun DiagStepCard(step: DiagnosticStepResult) {
-    val color = statusColor(step.status)
+private fun DiagStepCard(step: DiagnosticStepResult, active: Boolean) {
+    // «Зависший» RUNNING (прогон отменён) показываем как PENDING, а не вечным спиннером.
+    val status = if (!active && step.status == DiagnosticCheckStatus.RUNNING) {
+        DiagnosticCheckStatus.PENDING
+    } else {
+        step.status
+    }
+    val color = statusColor(status)
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(12.dp),
@@ -465,7 +483,7 @@ private fun DiagStepCard(step: DiagnosticStepResult) {
             verticalAlignment = Alignment.Top,
         ) {
             Box(modifier = Modifier.padding(top = 2.dp)) {
-                StatusIcon(status = step.status)
+                StatusIcon(status = status)
             }
             Spacer(Modifier.width(10.dp))
             Column(
@@ -494,7 +512,7 @@ private fun DiagStepCard(step: DiagnosticStepResult) {
                 Text(
                     text = step.summary,
                     style = MaterialTheme.typography.bodySmall,
-                    color = if (step.status == DiagnosticCheckStatus.FAIL) color else MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = if (status == DiagnosticCheckStatus.FAIL) color else MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 if (step.detail.isNotBlank()) {
                     Text(
@@ -528,14 +546,20 @@ private fun AllServersDiagTabContent(
         ) {
             Button(
                 onClick = onRun,
-                enabled = !running,
+                // Без серверов проверка ничего не делает — не даём нажимать впустую.
+                enabled = !running && servers.isNotEmpty(),
                 modifier = Modifier
                     .weight(1f)
-                    .height(50.dp),
+                    .height(48.dp),
                 shape = RoundedCornerShape(12.dp),
             ) {
                 if (running) {
-                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                    // onPrimary: иначе спиннер цвета primary не виден на фоне primary-кнопки.
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.onPrimary,
+                    )
                     Spacer(Modifier.width(8.dp))
                     Text("Проверка…")
                 } else {
@@ -547,7 +571,7 @@ private fun AllServersDiagTabContent(
             if (results.isNotEmpty()) {
                 OutlinedButton(
                     onClick = onOpenReport,
-                    modifier = Modifier.height(50.dp),
+                    modifier = Modifier.height(48.dp),
                     shape = RoundedCornerShape(12.dp),
                 ) {
                     Icon(Icons.Outlined.BugReport, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -563,7 +587,11 @@ private fun AllServersDiagTabContent(
 
         if (testedServers.isEmpty()) {
             Text(
-                text = "Результатов пока нет. Нажмите «Проверить все серверы» — будет выполнена реальная сетевая проверка каждого профиля.",
+                text = if (servers.isEmpty()) {
+                    "Серверов нет. Добавьте подписку или доступ во вкладке «Меню»."
+                } else {
+                    "Результатов пока нет. Нажмите «Проверить все серверы» — будет выполнена реальная сетевая проверка каждого профиля."
+                },
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

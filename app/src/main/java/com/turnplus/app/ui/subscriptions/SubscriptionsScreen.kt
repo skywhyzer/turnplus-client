@@ -1,6 +1,6 @@
-// TURNPLUS Client — UI: экран «Подписки».
-// Список подписок с компактным добавлением через диалог (или сразу карточкой,
-// если подписок ещё нет) + быстрые переходы в «Диагностику» и «Настройки».
+// TURNPLUS Client — UI: экран «Меню» (содержимое одноимённой вкладки).
+// Быстрые переходы в «Диагностику»/«Настройки»/«Деплой» + список подписок
+// с компактным добавлением через диалог (или сразу карточкой, если подписок ещё нет).
 @file:OptIn(ExperimentalMaterial3Api::class)
 
 package com.turnplus.app.ui.subscriptions
@@ -21,6 +21,7 @@ import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Speed
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
@@ -105,7 +106,7 @@ private fun UnifiedAddAccessFields(
             value = name,
             onValueChange = onNameChange,
             label = { Text("Имя (необязательно)") },
-            placeholder = { Text("Авто — по названию страны") },
+            placeholder = { Text("Авто — имя подписки или по стране") },
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
         )
@@ -131,9 +132,10 @@ fun SubscriptionsScreen(
     val autoHours by remember(appSettings) { appSettings.subscriptionsAutoRefreshHours() }
         .collectAsState(initial = -1)
 
-    var showAddDialog by remember { mutableStateOf(false) }
-    var newUrl by remember { mutableStateOf("") }
-    var newName by remember { mutableStateOf("") }
+    // rememberSaveable: введённые ссылка/имя и открытый диалог переживают поворот экрана.
+    var showAddDialog by rememberSaveable { mutableStateOf(false) }
+    var newUrl by rememberSaveable { mutableStateOf("") }
+    var newName by rememberSaveable { mutableStateOf("") }
     var adding by remember { mutableStateOf(false) }
     var refreshingAll by remember { mutableStateOf(false) }
     var refreshingIds by remember { mutableStateOf(setOf<String>()) }
@@ -141,13 +143,16 @@ fun SubscriptionsScreen(
     var deleting by remember { mutableStateOf<Subscription?>(null) }
 
     fun submitAdd(onSuccess: () -> Unit = {}) {
+        if (adding) return
         val url = newUrl.trim()
         if (url.isEmpty()) {
             scope.launch { snackbarHostState.notify("Вставьте ссылку подписки или ключ доступа") }
             return
         }
+        // Флаг ставим до запуска корутины: иначе два быстрых тапа по «Добавить»
+        // успевают запустить два импорта.
+        adding = true
         scope.launch {
-            adding = true
             try {
                 val sub = repo.addSubscription(newName.trim(), url)
                 newUrl = ""
@@ -181,7 +186,7 @@ fun SubscriptionsScreen(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Подписки",
+                        text = "Меню",
                         style = MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.SemiBold,
                     )
@@ -196,8 +201,8 @@ fun SubscriptionsScreen(
                 IconButton(
                     onClick = {
                         if (refreshingAll || subscriptions.isEmpty()) return@IconButton
+                        refreshingAll = true
                         scope.launch {
-                            refreshingAll = true
                             var ok = 0
                             var failed = 0
                             subscriptions.forEach { sub ->
@@ -291,7 +296,12 @@ fun SubscriptionsScreen(
                             shape = RoundedCornerShape(10.dp),
                         ) {
                             if (adding) {
-                                CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                                // onPrimary: иначе спиннер цвета primary сливается с фоном кнопки.
+                                CircularProgressIndicator(
+                                    Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.onPrimary,
+                                )
                             } else {
                                 Text("Добавить")
                             }
@@ -299,6 +309,14 @@ fun SubscriptionsScreen(
                     }
                 }
             } else {
+                // Экран теперь называется «Меню»: подпись отделяет список подписок
+                // от карточек-инструментов выше.
+                Text(
+                    text = "Подписки и доступы",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 2.dp),
+                )
                 subscriptions.forEach { sub ->
                     SubscriptionCard(
                         sub = sub,
@@ -306,8 +324,9 @@ fun SubscriptionsScreen(
                         syncTimeFormat = syncTimeFormat,
                         onRefresh = {
                             if (sub.id in refreshingIds) return@SubscriptionCard
+                            // Занимаем карточку до запуска корутины — защита от двойного тапа.
+                            refreshingIds = refreshingIds + sub.id
                             scope.launch {
-                                refreshingIds = refreshingIds + sub.id
                                 try {
                                     val parsed = repo.refreshSubscription(sub.id)
                                     snackbarHostState.notify("«${sub.name}»: серверов ${parsed.servers.size}")
@@ -364,13 +383,12 @@ fun SubscriptionsScreen(
             initial = target.name,
             onDismiss = { renaming = null },
             onSave = { value ->
+                renaming = null
                 scope.launch {
                     try {
                         repo.renameSubscription(target.id, value)
                     } catch (e: Exception) {
                         snackbarHostState.notify(e.message ?: "Не удалось переименовать")
-                    } finally {
-                        renaming = null
                     }
                 }
             },
@@ -385,14 +403,14 @@ fun SubscriptionsScreen(
             confirmButton = {
                 TextButton(
                     onClick = {
+                        // Закрываем диалог сразу, чтобы повторный тап не запустил удаление дважды.
+                        deleting = null
                         scope.launch {
                             try {
                                 repo.removeSubscription(target.id)
                                 snackbarHostState.notify("Подписка удалена")
                             } catch (e: Exception) {
                                 snackbarHostState.notify(e.message ?: "Не удалось удалить подписку")
-                            } finally {
-                                deleting = null
                             }
                         }
                     }
@@ -437,6 +455,7 @@ private fun ToolButtonCard(
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
                 Text(
                     text = subtitle,
@@ -526,6 +545,11 @@ private fun SubscriptionCard(
                         text = sub.kindLabel,
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        // weight(1f, fill = false): длинная метка источника ужимается,
+                        // не выдавливая дату синхронизации за границу карточки.
+                        modifier = Modifier.weight(1f, fill = false),
                     )
                 }
                 Text(
@@ -536,6 +560,7 @@ private fun SubscriptionCard(
                     },
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
                 )
             }
             if (sub.lastSyncError.isNotBlank()) {
@@ -572,10 +597,9 @@ private fun RenameDialog(
         },
         confirmButton = {
             TextButton(
-                onClick = {
-                    val value = text.trim()
-                    if (value.isNotEmpty()) onSave(value) else onDismiss()
-                }
+                // Пустое имя не сохраняем и не закрываем диалог молча: кнопка неактивна.
+                onClick = { onSave(text.trim()) },
+                enabled = text.isNotBlank(),
             ) { Text("Сохранить") }
         },
         dismissButton = {

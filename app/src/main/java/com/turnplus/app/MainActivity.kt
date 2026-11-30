@@ -1,12 +1,14 @@
 // TURNPLUS Client — точка входа UI.
 // ComponentActivity + Compose: компактный NavigationBar с 3 вкладками
-// (Главная, Подписки, Логи), вложенные экраны Диагностика/Настройки с BackHandler
-// и VpnService-флоу разрешения через ActivityResult API.
+// (Подключение, Меню, Логи), вложенные экраны Диагностика/Настройки с BackHandler,
+// VpnService-флоу разрешения через ActivityResult API и runtime-запрос
+// POST_NOTIFICATIONS (Android 13+) для уведомления туннеля в шторке.
 package com.turnplus.app
 
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -22,7 +24,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Article
-import androidx.compose.material.icons.outlined.Link
+import androidx.compose.material.icons.outlined.Menu
 import androidx.compose.material.icons.outlined.VpnKey
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -39,9 +41,11 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import com.turnplus.app.notifications.NotificationHelper
 import com.turnplus.app.settings.AppSettings
 import com.turnplus.app.tunnel.ConnectionManager
 import com.turnplus.app.tunnel.TunnelService
@@ -80,12 +84,12 @@ class MainActivity : ComponentActivity() {
 
 /** 3 лаконичные вкладки нижней навигации (без переноса слов). */
 private enum class MainTab(val label: String, val icon: ImageVector) {
-    HOME("Главная", Icons.Outlined.VpnKey),
-    SUBSCRIPTIONS("Подписки", Icons.Outlined.Link),
+    HOME("Подключение", Icons.Outlined.VpnKey),
+    SUBSCRIPTIONS("Меню", Icons.Outlined.Menu),
     LOGS("Логи", Icons.AutoMirrored.Outlined.Article),
 }
 
-/** Вложенные экраны, открываемые с Главной или из Подписок. */
+/** Вложенные экраны, открываемые с вкладки «Подключение» или из «Меню». */
 private enum class OverlayScreen {
     DIAGNOSTICS,
     SETTINGS,
@@ -104,9 +108,14 @@ fun AppScaffold(activity: ComponentActivity) {
     var pendingConnect by rememberSaveable { mutableStateOf(false) }
     var pendingOpenLogs by rememberSaveable { mutableStateOf(false) }
     var autoConnectDone by rememberSaveable { mutableStateOf(false) }
+    var notificationPermissionAsked by rememberSaveable { mutableStateOf(false) }
     var selectedTab by rememberSaveable { mutableStateOf(MainTab.HOME) }
     var activeOverlay by rememberSaveable { mutableStateOf<OverlayScreen?>(null) }
     var returnOverlay by rememberSaveable { mutableStateOf<OverlayScreen?>(null) }
+
+    // Держатель состояния вкладок: позиция скролла и rememberSaveable-переменные
+    // экранов переживают переключение вкладок (иначе вкладка пересоздаётся с нуля).
+    val tabStateHolder = rememberSaveableStateHolder()
 
     fun openVkCallsFrom(caller: OverlayScreen?) {
         returnOverlay = caller
@@ -150,6 +159,13 @@ fun AppScaffold(activity: ComponentActivity) {
         pendingOpenLogs = false
     }
 
+    // Разрешение POST_NOTIFICATIONS (Android 13+) запрашивается отдельным лаунчером:
+    // не пересекается с VPN-флоу и не блокирует UI. Отказ игнорируем — ОС сама
+    // перестанет показывать диалог после нескольких отказов.
+    val notificationsPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { }
+
     fun connectWithPermissionFlow(fromUser: Boolean) {
         scope.launch {
             val prepareIntent: Intent? = ConnectionManager.prepareIntent(context)
@@ -160,6 +176,20 @@ fun AppScaffold(activity: ComponentActivity) {
             } else {
                 connectAndStartService(openLogsIfEnabled = fromUser)
             }
+        }
+    }
+
+    // Запрос POST_NOTIFICATIONS ровно один раз после онбординга: ключ LaunchedEffect
+    // это onboardingDone, поэтому рекомпозиции не перезапускают эффект; флаг
+    // notificationPermissionAsked (rememberSaveable) дополнительно исключает
+    // повторный запрос при пересоздании Activity (например, поворот экрана).
+    LaunchedEffect(onboardingDone) {
+        if (onboardingDone != true || notificationPermissionAsked) return@LaunchedEffect
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !NotificationHelper.hasPostNotificationsPermission(context)
+        ) {
+            notificationPermissionAsked = true
+            notificationsPermissionLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
         }
     }
 
@@ -257,27 +287,33 @@ fun AppScaffold(activity: ComponentActivity) {
                         .padding(innerPadding),
                 ) {
                     when (selectedTab) {
-                        MainTab.HOME -> HomeScreen(
-                            context = context,
-                            onVpnPermissionNeeded = { connectWithPermissionFlow(fromUser = true) },
-                            onOpenDiagnostics = { activeOverlay = OverlayScreen.DIAGNOSTICS },
-                            onOpenSettings = { activeOverlay = OverlayScreen.SETTINGS },
-                            onOpenSubscriptions = { selectedTab = MainTab.SUBSCRIPTIONS },
-                            onOpenDeploy = { activeOverlay = OverlayScreen.DEPLOY },
-                            onOpenVkCalls = { openVkCallsFrom(null) },
-                        )
+                        MainTab.HOME -> tabStateHolder.SaveableStateProvider(key = MainTab.HOME.name) {
+                            HomeScreen(
+                                context = context,
+                                onVpnPermissionNeeded = { connectWithPermissionFlow(fromUser = true) },
+                                onOpenDiagnostics = { activeOverlay = OverlayScreen.DIAGNOSTICS },
+                                onOpenSettings = { activeOverlay = OverlayScreen.SETTINGS },
+                                onOpenSubscriptions = { selectedTab = MainTab.SUBSCRIPTIONS },
+                                onOpenDeploy = { activeOverlay = OverlayScreen.DEPLOY },
+                                onOpenVkCalls = { openVkCallsFrom(null) },
+                            )
+                        }
 
-                        MainTab.SUBSCRIPTIONS -> SubscriptionsScreen(
-                            context = context,
-                            onOpenDiagnostics = { activeOverlay = OverlayScreen.DIAGNOSTICS },
-                            onOpenSettings = { activeOverlay = OverlayScreen.SETTINGS },
-                            onOpenDeploy = { activeOverlay = OverlayScreen.DEPLOY },
-                        )
+                        MainTab.SUBSCRIPTIONS -> tabStateHolder.SaveableStateProvider(key = MainTab.SUBSCRIPTIONS.name) {
+                            SubscriptionsScreen(
+                                context = context,
+                                onOpenDiagnostics = { activeOverlay = OverlayScreen.DIAGNOSTICS },
+                                onOpenSettings = { activeOverlay = OverlayScreen.SETTINGS },
+                                onOpenDeploy = { activeOverlay = OverlayScreen.DEPLOY },
+                            )
+                        }
 
-                        MainTab.LOGS -> LogsScreen(
-                            context = context,
-                            onOpenDiagnostics = { activeOverlay = OverlayScreen.DIAGNOSTICS },
-                        )
+                        MainTab.LOGS -> tabStateHolder.SaveableStateProvider(key = MainTab.LOGS.name) {
+                            LogsScreen(
+                                context = context,
+                                onOpenDiagnostics = { activeOverlay = OverlayScreen.DIAGNOSTICS },
+                            )
+                        }
                     }
                 }
             }

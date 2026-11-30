@@ -1,14 +1,20 @@
-// TURNPLUS Client — UI: главный экран.
-// Режим подключения (WDTT / Universal) в самом верху, статус и кнопка туннеля,
-// компактная статистика и выбор серверов прямо на Главной (группировка по подпискам).
-@file:OptIn(ExperimentalMaterial3Api::class)
+// TURNPLUS Client — UI: главный экран (вкладка «Подключение»).
+// Сверху — статусная карточка с бейджем активного движка (WDTT / sing-box),
+// живым uptime сессии и компактной статистикой; ниже — фильтр по подписке
+// (чипы «Все» + подписки) и список серверов активного режима с группировкой
+// «Ручные»/подписки. Смена сервера запрещена при активном туннеле, а после
+// явного отключения «Подключить» на 2 секунды блокируется (ui.disconnectAtMs).
+@file:OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 
 package com.turnplus.app.ui.home
 
 import android.content.Context
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,8 +27,10 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -58,6 +66,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -88,11 +97,14 @@ import com.turnplus.core.model.ServerEntry
 import com.turnplus.core.model.WdttServer
 import com.turnplus.core.model.formatServerTitle
 import com.turnplus.core.model.hasLeadingFlagEmoji
+import com.turnplus.core.subscription.Subscription
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 @Composable
@@ -133,17 +145,36 @@ fun HomeScreen(
     val allServers by produceState(initialValue = emptyList<ServerEntry>(), registry) {
         registry.servers().collect { value = it }
     }
-    val subscriptionNames by produceState(initialValue = emptyMap<String, String>(), subscriptionRepo) {
-        subscriptionRepo.subscriptions().collect { list ->
-            value = list.associate { it.id to it.name }
-        }
+    // Подписки держим списком (порядок репозитория = порядок чипов фильтра);
+    // имена — для групповых подписей и чипов.
+    val subscriptions by produceState(initialValue = emptyList<Subscription>(), subscriptionRepo) {
+        subscriptionRepo.subscriptions().collect { value = it }
     }
+    val subscriptionNames = remember(subscriptions) { subscriptions.associate { it.id to it.name } }
 
     var testing by remember { mutableStateOf(false) }
     var autoSelecting by remember { mutableStateOf(false) }
     var serverHint by remember { mutableStateOf<String?>(null) }
     var editingWdtt by remember { mutableStateOf<WdttServer?>(null) }
     var showErrorReportDialog by remember { mutableStateOf(false) }
+    // Ручной сервер, для которого открыт диалог удаления (долгое нажатие на карточке).
+    var deletingServer by remember { mutableStateOf<ServerEntry?>(null) }
+    // Фильтр серверов по активной подписке: FILTER_ALL или id подписки.
+    // rememberSaveable переживает поворот экрана; кроме того, выбор сохраняется
+    // в AppSettings и восстанавливается при новом запуске приложения.
+    var subscriptionFilter by rememberSaveable { mutableStateOf(FILTER_ALL) }
+
+    // Единая точка смены фильтра: локальное состояние + запись в настройки.
+    fun applySubscriptionFilter(value: String) {
+        subscriptionFilter = value
+        scope.launch { settings.setSelectedSubscriptionFilter(value) }
+    }
+
+    // Восстановление сохранённого фильтра при старте экрана.
+    LaunchedEffect(Unit) {
+        val saved = settings.selectedSubscriptionFilter().first()
+        if (saved.isNotBlank() && saved != subscriptionFilter) subscriptionFilter = saved
+    }
 
     val statusColor: Color = when (engineState) {
         EngineState.Connected -> TurnplusColors.terminalGreen
@@ -158,6 +189,42 @@ fun HomeScreen(
         EngineState.Idle, EngineState.Stopped -> "Отключено"
     }
     val isOn = engineState is EngineState.Connected || engineState is EngineState.Connecting
+
+    // ─── Uptime сессии: считаем от process-level метки connectedAtMs из UiState, ───
+    // чтобы длительность не обнулялась при уходе с вкладки/пересоздании экрана.
+    val isTunnelConnected = engineState is EngineState.Connected
+    val connectedAtMs = ui.connectedAtMs
+    val uptimeText by produceState<String?>(initialValue = null, connectedAtMs, isTunnelConnected) {
+        val startedAt = connectedAtMs
+        if (startedAt == null || !isTunnelConnected) {
+            // Не Connected (Idle/Connecting/Failed/Stopped) — длительность не показываем.
+            value = null
+        } else {
+            while (true) {
+                val elapsedSeconds = ((System.currentTimeMillis() - startedAt) / 1_000L).coerceAtLeast(0L)
+                value = formatUptime(elapsedSeconds)
+                delay(UPTIME_TICK_MS)
+            }
+        }
+    }
+
+    // ─── КД на «Подключить» после явного отключения: ui.disconnectAtMs + 2 секунды. ───
+    // Остаток пересчитывается только пока он положителен (тик 250 мс), затем тикер засыпает.
+    val disconnectAtMs = ui.disconnectAtMs
+    val cooldownLeftMs by produceState(
+        initialValue = disconnectCooldownLeftMs(disconnectAtMs),
+        disconnectAtMs,
+    ) {
+        var left = disconnectCooldownLeftMs(disconnectAtMs)
+        while (left > 0L) {
+            value = left
+            delay(COOLDOWN_TICK_MS)
+            left = disconnectCooldownLeftMs(disconnectAtMs)
+        }
+        value = 0L
+    }
+    // КД относится только к «Подключить»: «Отключить»/«Отменить подключение» всегда доступны.
+    val connectOnCooldown = cooldownLeftMs > 0L && !isOn
 
     // Показываем переключатель режима только если есть серверы обоих типов (WDTT и Universal).
     val hasWdtt = remember(allServers) { allServers.any { it is ServerEntry.Wdtt } }
@@ -189,6 +256,37 @@ fun HomeScreen(
             ?: allServers.firstOrNull { it.displayName == ui.selectedServerName }
     }
 
+    // ─── Фильтр серверов по активной подписке ───
+    // id подписок, у которых есть серверы текущего режима (в порядке списка серверов).
+    val subscriptionIdsWithServers = remember(visibleServers) {
+        visibleServers.mapNotNull { it.subscriptionId }.distinct()
+    }
+    // Чипы показываем только для подписок с серверами режима; порядок — как в репозитории.
+    // «Осиротевшие» id (серверы есть, подписки в репо уже нет) добавляем в конец с fallback-именем.
+    val filterableSubscriptionIds = remember(subscriptions, subscriptionIdsWithServers) {
+        if (subscriptionIdsWithServers.isEmpty()) {
+            emptyList<String>()
+        } else {
+            val knownIds = subscriptions.map { it.id }
+            knownIds.filter { it in subscriptionIdsWithServers } +
+                subscriptionIdsWithServers.filterNot { it in knownIds }
+        }
+    }
+    // «Все» — видим все серверы режима, иначе — только серверы выбранной подписки.
+    val filteredServers = remember(visibleServers, subscriptionFilter) {
+        if (subscriptionFilter == FILTER_ALL) visibleServers
+        else visibleServers.filter { it.subscriptionId == subscriptionFilter }
+    }
+    // Выбранная подписка исчезла из репозитория (удалена) — сбрасываем фильтр на «Все».
+    LaunchedEffect(subscriptions, subscriptionFilter) {
+        if (subscriptionFilter != FILTER_ALL && subscriptions.none { it.id == subscriptionFilter }) {
+            applySubscriptionFilter(FILTER_ALL)
+        }
+    }
+    // Имя подписки для чипов и групп: из репозитория, иначе короткий технический fallback.
+    fun subscriptionDisplayName(id: String): String =
+        subscriptionNames[id]?.takeIf { it.isNotBlank() } ?: "Подписка ${id.take(8)}"
+
     // Автоматически определяем и кэшируем код страны для серверов без флага.
     val missingCountryKey = remember(allServers) {
         allServers.filter { it.countryCode.isBlank() && !hasLeadingFlagEmoji(it.displayName) }
@@ -217,11 +315,45 @@ fun HomeScreen(
     }
 
     fun selectServer(entry: ServerEntry) {
+        // При активном туннеле сервер не меняем: иначе «Отключить» уйдёт не на тот сервер,
+        // а движок продолжит работать со старым. Пользователю показываем подсказку.
+        if (isOn) {
+            serverHint = "Отключите туннель, чтобы сменить сервер"
+            return
+        }
         scope.launch {
             when (entry) {
                 is ServerEntry.Wdtt -> settings.setSelectedWdttServerId(entry.id)
                 is ServerEntry.Universal -> settings.setSelectedProxyServerId(entry.id)
             }
+        }
+    }
+
+    // Долгое нажатие на карточке РУЧНОГО сервера: подтверждение и удаление из реестра.
+    // Ручные записи (subscriptionId == null) больше нигде не управляются — это
+    // единственная точка удаления «призраков», оставшихся после чистки подписок.
+    fun requestDeleteManualServer(entry: ServerEntry) {
+        if (isOn) {
+            serverHint = "Отключите туннель, чтобы удалить сервер"
+            return
+        }
+        deletingServer = entry
+    }
+
+    fun confirmDeleteManualServer(entry: ServerEntry) {
+        deletingServer = null
+        scope.launch {
+            when (entry) {
+                is ServerEntry.Wdtt -> {
+                    registry.removeWdttServer(entry.id)
+                    if (activeSelectedId == entry.id) settings.setSelectedWdttServerId("")
+                }
+                is ServerEntry.Universal -> {
+                    registry.removeProxyServer(entry.id)
+                    if (activeSelectedId == entry.id) settings.setSelectedProxyServerId("")
+                }
+            }
+            serverHint = "Сервер «${entry.displayName}» удалён"
         }
     }
 
@@ -350,12 +482,20 @@ fun HomeScreen(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = statusText,
-                                    style = MaterialTheme.typography.titleLarge,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = statusColor,
-                                )
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        text = statusText,
+                                        style = MaterialTheme.typography.titleLarge,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = statusColor,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false),
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    // Компактный бейдж: какой движок сейчас активен (WDTT / sing-box).
+                                    EngineModeBadge(mode)
+                                }
                                 Text(
                                     text = selectedEntry?.let {
                                         formatServerTitle(it.displayName, it.countryCode, it.id)
@@ -512,11 +652,15 @@ fun HomeScreen(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
-                                StatTile(
-                                    label = if (mode == AppMode.WDTT) "Воркеры" else "Соединения",
-                                    value = stats?.activeWorkers?.toString() ?: "—",
-                                    modifier = Modifier.weight(1f),
-                                )
+                                // «Воркеры» осмысленны только для WDTT: в Universal показываем
+                                // только трафик (непонятный тайл «Соединения» убран).
+                                if (mode == AppMode.WDTT) {
+                                    StatTile(
+                                        label = "Воркеры",
+                                        value = stats?.activeWorkers?.toString() ?: "—",
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
                                 StatTile(
                                     label = "Принято",
                                     value = stats?.let { formatMb(it.downMb) } ?: "—",
@@ -527,6 +671,16 @@ fun HomeScreen(
                                     value = stats?.let { formatMb(it.upMb) } ?: "—",
                                     modifier = Modifier.weight(1f),
                                 )
+                                // Длительность сессии — только в Connected (в Connecting сессии ещё нет).
+                                if (isTunnelConnected) {
+                                    uptimeText?.let { uptime ->
+                                        StatTile(
+                                            label = "Длительность",
+                                            value = uptime,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -541,7 +695,8 @@ fun HomeScreen(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            text = "Серверы · ${visibleServers.size}",
+                            // Счётчик показывает число серверов после фильтра по подписке.
+                            text = "Серверы · ${filteredServers.size}",
                             style = MaterialTheme.typography.titleMedium,
                             modifier = Modifier.weight(1f),
                         )
@@ -586,43 +741,107 @@ fun HomeScreen(
                 }
             }
 
-            // ─── Пустое состояние / список серверов на Главной ───
-            if (visibleServers.isEmpty()) {
-                item(key = "servers_empty") {
-                    Surface(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(14.dp),
-                        color = MaterialTheme.colorScheme.surface,
+            // ─── Чипы фильтра по подписке (между заголовком «Серверы» и списком) ───
+            // Показываем только если есть хотя бы одна подписка с серверами текущего режима;
+            // при нуле подписок секция выглядит как раньше (без фильтра).
+            if (visibleServers.isNotEmpty() && filterableSubscriptionIds.isNotEmpty()) {
+                item(key = "subscription_filter") {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Column(
-                            modifier = Modifier.padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            val modeLabel = if (mode == AppMode.WDTT) "WDTT" else "sing-box"
-                            Text(
-                                text = if (allServers.isEmpty()) {
-                                    "Серверов пока нет. Добавьте подписку, чтобы начать работу."
-                                } else {
-                                    "Нет серверов для режима $modeLabel."
+                        FilterChip(
+                            selected = subscriptionFilter == FILTER_ALL,
+                            onClick = { applySubscriptionFilter(FILTER_ALL) },
+                            label = { Text("Все", maxLines = 1) },
+                        )
+                        filterableSubscriptionIds.forEach { subscriptionId ->
+                            FilterChip(
+                                selected = subscriptionFilter == subscriptionId,
+                                onClick = { applySubscriptionFilter(subscriptionId) },
+                                label = {
+                                    Text(
+                                        text = subscriptionDisplayName(subscriptionId),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.widthIn(max = 180.dp),
+                                    )
                                 },
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedButton(onClick = onOpenSubscriptions) {
-                                    Text("Подписки")
-                                }
-                                OutlinedButton(onClick = onOpenDeploy) {
-                                    Text("Свой VPS")
+                        }
+                    }
+                }
+            }
+
+            // ─── Пустое состояние / список серверов на Главной ───
+            when {
+                visibleServers.isEmpty() -> {
+                    item(key = "servers_empty") {
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(14.dp),
+                            color = MaterialTheme.colorScheme.surface,
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                val modeLabel = if (mode == AppMode.WDTT) "WDTT" else "sing-box"
+                                Text(
+                                    text = if (allServers.isEmpty()) {
+                                        "Серверов пока нет. Добавьте подписку, чтобы начать работу."
+                                    } else {
+                                        "Нет серверов для режима $modeLabel."
+                                    },
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    // Вкладка подписок теперь называется «Меню».
+                                    OutlinedButton(onClick = onOpenSubscriptions) {
+                                        Text("Меню")
+                                    }
+                                    OutlinedButton(onClick = onOpenDeploy) {
+                                        Text("Свой VPS")
+                                    }
                                 }
                             }
                         }
                     }
                 }
-            } else {
-                if (manualServers.isNotEmpty()) {
-                    item(key = "group:manual") { ServerGroupLabel("Ручные") }
-                    items(manualServers, key = { it.id }) { entry ->
+
+                // Выбрана подписка, у которой нет серверов текущего режима
+                // (например, после переключения WDTT ↔ sing-box).
+                filteredServers.isEmpty() -> {
+                    item(key = "filter_empty") {
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(14.dp),
+                            color = MaterialTheme.colorScheme.surface,
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                val modeLabel = if (mode == AppMode.WDTT) "WDTT" else "sing-box"
+                                Text(
+                                    text = "В этой подписке нет серверов для режима $modeLabel.",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                OutlinedButton(onClick = { applySubscriptionFilter(FILTER_ALL) }) {
+                                    Text("Другая подписка")
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Фильтр по одной подписке: прежние карточки, групповая подпись не нужна.
+                subscriptionFilter != FILTER_ALL -> {
+                    items(filteredServers, key = { it.id }) { entry ->
                         CompactServerCard(
                             entry = entry,
                             selected = entry.id == activeSelectedId,
@@ -633,19 +852,39 @@ fun HomeScreen(
                         )
                     }
                 }
-                bySubscription.forEach { (subscriptionId, list) ->
-                    val title = subscriptionNames[subscriptionId]
-                        ?: "Подписка ${subscriptionId.take(8)}"
-                    item(key = "group:$subscriptionId") { ServerGroupLabel(title) }
-                    items(list, key = { it.id }) { entry ->
-                        CompactServerCard(
-                            entry = entry,
-                            selected = entry.id == activeSelectedId,
-                            onClick = { selectServer(entry) },
-                            onEditWdtt = if (entry is ServerEntry.Wdtt) {
-                                { editingWdtt = entry.server }
-                            } else null,
-                        )
+
+                // «Все»: прежнее поведение — группы «Ручные» и по подпискам.
+                else -> {
+                    if (manualServers.isNotEmpty()) {
+                        item(key = "group:manual") {
+                            ServerGroupLabel("Ручные · долгий тап — удаление")
+                        }
+                        items(manualServers, key = { it.id }) { entry ->
+                            CompactServerCard(
+                                entry = entry,
+                                selected = entry.id == activeSelectedId,
+                                onClick = { selectServer(entry) },
+                                onEditWdtt = if (entry is ServerEntry.Wdtt) {
+                                    { editingWdtt = entry.server }
+                                } else null,
+                                onDeleteManual = { requestDeleteManualServer(entry) },
+                            )
+                        }
+                    }
+                    bySubscription.forEach { (subscriptionId, list) ->
+                        item(key = "group:$subscriptionId") {
+                            ServerGroupLabel(subscriptionDisplayName(subscriptionId))
+                        }
+                        items(list, key = { it.id }) { entry ->
+                            CompactServerCard(
+                                entry = entry,
+                                selected = entry.id == activeSelectedId,
+                                onClick = { selectServer(entry) },
+                                onEditWdtt = if (entry is ServerEntry.Wdtt) {
+                                    { editingWdtt = entry.server }
+                                } else null,
+                            )
+                        }
                     }
                 }
             }
@@ -670,6 +909,9 @@ fun HomeScreen(
                         onVpnPermissionNeeded()
                     }
                 },
+                // КД после явного отключения блокирует только «Подключить»;
+                // «Отключить»/«Отменить подключение» остаются доступными.
+                enabled = !connectOnCooldown,
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(54.dp),
@@ -677,6 +919,10 @@ fun HomeScreen(
                 colors = ButtonDefaults.buttonColors(
                     containerColor = if (isOn) TurnplusColors.terminalRed else TurnplusColors.terminalGreen,
                     contentColor = Color.White,
+                    // Приглушённый, но всё ещё «зелёный» вид в состоянии КД.
+                    disabledContainerColor = (if (isOn) TurnplusColors.terminalRed else TurnplusColors.terminalGreen)
+                        .copy(alpha = 0.35f),
+                    disabledContentColor = Color.White.copy(alpha = 0.7f),
                 ),
             ) {
                 if (engineState is EngineState.Connecting) {
@@ -694,9 +940,10 @@ fun HomeScreen(
                 }
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    text = when (engineState) {
-                        is EngineState.Connecting -> "Отменить подключение"
-                        EngineState.Connected -> "Отключить"
+                    text = when {
+                        engineState is EngineState.Connecting -> "Отменить подключение"
+                        engineState is EngineState.Connected -> "Отключить"
+                        connectOnCooldown -> "Подождите…"
                         else -> "Подключить"
                     },
                     fontSize = 16.sp,
@@ -796,6 +1043,28 @@ fun HomeScreen(
         )
     }
 
+    // Диалог удаления ручного сервера (долгое нажатие на карточке группы «Ручные»).
+    deletingServer?.let { target ->
+        AlertDialog(
+            onDismissRequest = { deletingServer = null },
+            title = { Text("Удалить сервер?") },
+            text = {
+                Text(
+                    text = "«${formatServerTitle(target.displayName, target.countryCode, target.id)}» " +
+                        "будет удалён из ручных серверов.",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { confirmDeleteManualServer(target) }) {
+                    Text("Удалить", color = TurnplusColors.terminalRed)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deletingServer = null }) { Text("Отмена") }
+            },
+        )
+    }
+
     if (showErrorReportDialog) {
         val errMsg = (engineState as? EngineState.Failed)?.message ?: ui.lastErrorMessage.orEmpty()
         DiagnosticReportDialog(
@@ -832,6 +1101,37 @@ private fun StatTile(
     }
 }
 
+/**
+ * Компактный бейдж активного движка рядом со статусом: «WDTT» или «sing-box».
+ * Нужен, чтобы пользователь всегда видел, какой режим реально включён.
+ */
+@Composable
+private fun EngineModeBadge(mode: AppMode) {
+    val label = if (mode == AppMode.WDTT) "WDTT" else "sing-box"
+    val container = if (mode == AppMode.WDTT) {
+        MaterialTheme.colorScheme.primaryContainer
+    } else {
+        MaterialTheme.colorScheme.secondaryContainer
+    }
+    val content = if (mode == AppMode.WDTT) {
+        MaterialTheme.colorScheme.onPrimaryContainer
+    } else {
+        MaterialTheme.colorScheme.onSecondaryContainer
+    }
+    Surface(
+        shape = RoundedCornerShape(6.dp),
+        color = container,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.SemiBold,
+            color = content,
+            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+        )
+    }
+}
+
 @Composable
 private fun ServerGroupLabel(title: String) {
     Text(
@@ -848,6 +1148,7 @@ private fun CompactServerCard(
     selected: Boolean,
     onClick: () -> Unit,
     onEditWdtt: (() -> Unit)? = null,
+    onDeleteManual: (() -> Unit)? = null,
 ) {
     val protocolLabel = when (entry) {
         is ServerEntry.Wdtt -> "WDTT"
@@ -866,7 +1167,10 @@ private fun CompactServerCard(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(14.dp))
-            .clickable(onClick = onClick),
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = onDeleteManual,
+            ),
         shape = RoundedCornerShape(14.dp),
         color = if (selected) {
             MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
@@ -965,3 +1269,39 @@ private fun latencyColor(ms: Long): Color = when {
 }
 
 private fun formatMb(mb: Double): String = "%.1f МБ".format(mb)
+
+// ═══ Константы главного экрана ═══
+
+/** Значение фильтра «Все подписки» (сам фильтр — id подписки либо этот сентинел). */
+private const val FILTER_ALL = "all"
+
+/** Период тика живого uptime сессии. */
+private const val UPTIME_TICK_MS = 1_000L
+
+/** КД на «Подключить» после явного отключения (по контракту ui.disconnectAtMs). */
+private const val DISCONNECT_COOLDOWN_MS = 2_000L
+
+/** Период опроса остатка КД: тикаем только пока КД активен. */
+private const val COOLDOWN_TICK_MS = 250L
+
+/** Остаток КД на «Подключить» в мс; 0 — КД нет (таймер не нужен). */
+private fun disconnectCooldownLeftMs(disconnectAtMs: Long?): Long {
+    val disconnectedAt = disconnectAtMs ?: return 0L
+    return (disconnectedAt + DISCONNECT_COOLDOWN_MS - System.currentTimeMillis()).coerceAtLeast(0L)
+}
+
+/** Uptime сессии: «ММ:СС» до часа и «ЧЧ:ММ:СС» после. */
+private fun formatUptime(totalSeconds: Long): String {
+    val safeSeconds = totalSeconds.coerceAtLeast(0L)
+    val hours = safeSeconds / 3_600L
+    val minutes = (safeSeconds % 3_600L) / 60L
+    val seconds = safeSeconds % 60L
+    return if (hours > 0L) {
+        "${twoDigits(hours)}:${twoDigits(minutes)}:${twoDigits(seconds)}"
+    } else {
+        "${twoDigits(minutes)}:${twoDigits(seconds)}"
+    }
+}
+
+/** Двузначное представление (часы тоже дополняем до двух цифр). */
+private fun twoDigits(value: Long): String = if (value < 10L) "0$value" else value.toString()

@@ -147,6 +147,7 @@ class AppSettings(context: Context) {
         private val SING_BOX_LOG_LEVEL = stringPreferencesKey("sing_box_log_level") // warn|info|debug
 
         // ═══ Поведение ═══
+        private val SELECTED_SUBSCRIPTION_FILTER = stringPreferencesKey("selected_subscription_filter")
         private val AUTO_CONNECT = booleanPreferencesKey("auto_connect")
         private val SUBSCRIPTIONS_AUTO_REFRESH_HOURS = intPreferencesKey("subscriptions_auto_refresh_hours")
         private val AUTO_SELECT_BEST = booleanPreferencesKey("auto_select_best")
@@ -184,6 +185,15 @@ class AppSettings(context: Context) {
 
     suspend fun setSelectedProxyServerId(id: String) {
         dataStore.edit { prefs -> prefs[SELECTED_PROXY_SERVER_ID] = id }
+    }
+
+    // ═══ Фильтр подписок на Главной ═══
+
+    /** Последний выбранный на Главной фильтр подписки: "all" или id подписки; "" — не задан. */
+    fun selectedSubscriptionFilter(): Flow<String> = data.map { it[SELECTED_SUBSCRIPTION_FILTER] ?: "" }
+
+    suspend fun setSelectedSubscriptionFilter(value: String) {
+        dataStore.edit { prefs -> prefs[SELECTED_SUBSCRIPTION_FILTER] = value.trim() }
     }
 
     // ═══ Глобальные хеши VK ═══

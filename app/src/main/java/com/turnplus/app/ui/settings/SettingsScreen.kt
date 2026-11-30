@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -147,8 +148,8 @@ fun SettingsScreen(
             },
         )
     }
-    var showAppsPicker by remember { mutableStateOf(false) }
-    var showWhitelistDialog by remember { mutableStateOf(false) }
+    var showAppsPicker by rememberSaveable { mutableStateOf(false) }
+    var showWhitelistDialog by rememberSaveable { mutableStateOf(false) }
     var updatingWhitelist by remember { mutableStateOf(false) }
     var wdttExpanded by remember { mutableStateOf(false) }
     var bypassExpanded by remember { mutableStateOf(false) }
@@ -328,7 +329,7 @@ fun SettingsScreen(
                         )
                         ReadOnlyRow(
                             title = "TUN и маршрутизация",
-                            subtitle = "TUN MTU 1400 · системный DNS через Android DnsResolver · общие правила фильтрации из вкладки «Общие»",
+                            subtitle = "TUN MTU 1400 · системный DNS через Android DnsResolver · общие правила фильтрации из раздела «Общие»",
                         )
                     }
 
@@ -547,7 +548,9 @@ fun SettingsScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(340.dp)
+                        // heightIn, а не height: в ландшафте фиксированные 340dp не помещаются
+                        // в диалог и список доменов обрезался бы вместе с кнопками.
+                        .heightIn(max = 340.dp)
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
@@ -749,6 +752,9 @@ private fun ChoiceRow(
 private fun DnsRow(current: String, onSet: suspend (String) -> Unit) {
     val scope = rememberCoroutineScope()
     val isCustom = current.isNotBlank() && current !in KNOWN_DNS
+    // «Свой» — локальный режим ввода: сам чип не пишет заглушку «custom» в настройки,
+    // иначе в DNS движка уходила бы строка «custom» до ввода реального адреса.
+    var customMode by remember(current) { mutableStateOf(isCustom) }
     Column(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -757,36 +763,40 @@ private fun DnsRow(current: String, onSet: suspend (String) -> Unit) {
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             FilterChip(
                 selected = current == "yandex",
-                onClick = { scope.launch { onSet("yandex") } },
+                onClick = { customMode = false; scope.launch { onSet("yandex") } },
                 label = { Text("Yandex") },
             )
             FilterChip(
                 selected = current == "cloudflare",
-                onClick = { scope.launch { onSet("cloudflare") } },
+                onClick = { customMode = false; scope.launch { onSet("cloudflare") } },
                 label = { Text("Cloudflare") },
             )
             FilterChip(
                 selected = current == "google",
-                onClick = { scope.launch { onSet("google") } },
+                onClick = { customMode = false; scope.launch { onSet("google") } },
                 label = { Text("Google") },
             )
             FilterChip(
                 selected = current == "operator",
-                onClick = { scope.launch { onSet("operator") } },
+                onClick = { customMode = false; scope.launch { onSet("operator") } },
                 label = { Text("Оператор") },
             )
             FilterChip(
-                selected = isCustom,
-                onClick = { if (!isCustom) scope.launch { onSet("custom") } },
+                selected = customMode,
+                onClick = { customMode = true },
                 label = { Text("Свой") },
             )
         }
-        if (isCustom) {
+        if (customMode) {
             SettingsTextField(
                 label = "Свой DNS",
-                value = current,
+                // Старое значение-заглушка «custom» не показывается как введённый адрес.
+                value = if (isCustom && current != "custom") current else "",
                 placeholder = "например, 77.88.8.8",
-            ) { value -> onSet(value) }
+            ) { value ->
+                val cleaned = value.trim()
+                if (cleaned.isNotEmpty() && cleaned != "custom") onSet(cleaned)
+            }
         }
     }
 }

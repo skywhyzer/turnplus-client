@@ -79,7 +79,7 @@ private val ONBOARDING_STEPS = listOf(
             ),
             OnboardingBullet(
                 title = "Свой сервер за пару минут",
-                description = "Раздел «Свой сервер» разворачивает turnplus-server на ваш VPS по SSH прямо с телефона.",
+                description = "Карточка «Свой сервер (Деплой)» во вкладке «Меню» разворачивает turnplus-server на вашем VPS по SSH прямо с телефона.",
             ),
         ),
     ),
@@ -91,7 +91,7 @@ private val ONBOARDING_STEPS = listOf(
         bullets = listOf(
             OnboardingBullet(
                 title = "1. Добавьте сервер",
-                description = "Вставьте ссылку qwdtt:// или подписку во вкладке «Подписки», либо разверните свой VPS.",
+                description = "Вставьте ссылку qwdtt:// или подписку во вкладке «Меню», либо разверните свой VPS.",
             ),
             OnboardingBullet(
                 title = "2. Настройте «Мои VK-звонки»",
@@ -119,7 +119,7 @@ private val ONBOARDING_STEPS = listOf(
             ),
             OnboardingBullet(
                 title = "Разрешение Android VPN",
-                description = "Нажмите «Ок», выберите сервер на Главной и подтвердите системный запрос на создание VPN.",
+                description = "Нажмите «Ок», выберите сервер во вкладке «Подключение» и подтвердите системный запрос на создание VPN.",
             ),
         ),
     ),

@@ -57,6 +57,7 @@ import com.turnplus.app.ui.theme.TurnplusColors
 import com.turnplus.core.model.AppMode
 import com.turnplus.core.model.ProxyProtocol
 import com.turnplus.core.model.ServerEntry
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 
@@ -105,6 +106,11 @@ fun ServersScreen(context: Context) {
             try {
                 val results = ConnectionManager.testAll(context)
                 infoMessage = "Проверено серверов: ${results.size}"
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // Иначе исключение роняло приложение, а строка «Проверка серверов…» зависала.
+                infoMessage = e.message ?: "Не удалось проверить серверы"
             } finally {
                 testing = false
             }
@@ -127,6 +133,10 @@ fun ServersScreen(context: Context) {
                     val best = registry.byId(bestId)
                     infoMessage = "Выбран лучший: ${best?.displayName ?: bestId}"
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                infoMessage = e.message ?: "Не удалось выполнить авто-выбор"
             } finally {
                 autoSelecting = false
             }
@@ -215,7 +225,7 @@ fun ServersScreen(context: Context) {
             if (servers.isEmpty()) {
                 item {
                     Text(
-                        text = "Нет серверов. Добавьте их на вкладке «Подписки».",
+                        text = "Нет серверов. Добавьте их во вкладке «Меню» (подписки и доступы).",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

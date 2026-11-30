@@ -13,8 +13,11 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.turnplus.app.settings.AppSettings
 import kotlinx.coroutines.Dispatchers
@@ -25,6 +28,12 @@ import kotlinx.coroutines.withContext
 private data class AppRow(
     val packageName: String,
     val label: String,
+)
+
+/** Saver выбранных пакетов: выбор и поиск переживают поворот экрана. */
+private val SelectedPackagesSaver = listSaver<Set<String>, String>(
+    save = { it.toList() },
+    restore = { it.toSet() },
 )
 
 @Composable
@@ -60,12 +69,23 @@ fun AppsPickerDialog(
         }
     }
 
-    // Предвыбранные пакеты из настроек (CSV).
-    val savedCsv by remember(appSettings) { appSettings.appPackages() }.collectAsState(initial = "")
-    var selected by remember(savedCsv) {
-        mutableStateOf(savedCsv.split(',').filter { it.isNotBlank() }.toSet())
+    // Предвыбранные пакеты из настроек (CSV). initial = null отличает «ещё не прочитано»
+    // от «список пуст»: иначе первый же пустой emission сбрасывает уже сделанный выбор.
+    val savedCsv by remember(appSettings) { appSettings.appPackages() }.collectAsState(initial = null)
+    var selected by rememberSaveable(stateSaver = SelectedPackagesSaver) {
+        mutableStateOf(emptySet<String>())
     }
-    var query by remember { mutableStateOf("") }
+    var selectionInitialized by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(savedCsv) {
+        if (selectionInitialized) return@LaunchedEffect
+        val csv = savedCsv ?: return@LaunchedEffect
+        // Не перетираем выбор, если пользователь успел что-то отметить до чтения настроек.
+        if (selected.isEmpty()) {
+            selected = csv.split(',').filter { it.isNotBlank() }.toSet()
+        }
+        selectionInitialized = true
+    }
+    var query by rememberSaveable { mutableStateOf("") }
 
     val list = remember(installed, query) {
         val q = query.trim().lowercase()
@@ -128,23 +148,32 @@ fun AppsPickerDialog(
                                             else selected - app.packageName
                                     },
                                 )
-                                Column {
+                                Column(modifier = Modifier.weight(1f)) {
                                     Text(
                                         app.label,
                                         style = MaterialTheme.typography.bodyMedium,
                                         maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
                                     Text(
                                         app.packageName,
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
                                 }
                             }
                         }
                         if (list.isEmpty()) {
-                            item { Text("Приложения не найдены") }
+                            item {
+                                Text(
+                                    text = "Приложения не найдены",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(vertical = 8.dp),
+                                )
+                            }
                         }
                     }
                 }

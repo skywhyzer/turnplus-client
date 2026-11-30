@@ -139,6 +139,15 @@ private fun severity(level: Level): Int = when (level) {
     Level.ERROR -> 4
 }
 
+/** Русские подписи уровня: в деталях записи раньше показывался enum (INFO/WARN/ERROR). */
+private fun levelLabel(level: Level): String = when (level) {
+    Level.DEBUG -> "Отладка"
+    Level.INFO -> "Инфо"
+    Level.SUCCESS -> "Успех"
+    Level.WARN -> "Предупреждение"
+    Level.ERROR -> "Ошибка"
+}
+
 @Composable
 fun LogsScreen(
     context: Context,
@@ -170,9 +179,9 @@ fun LogsScreen(
     var showPipelineCard by rememberSaveable { mutableStateOf(true) }
     var query by rememberSaveable { mutableStateOf("") }
     var autoScroll by rememberSaveable { mutableStateOf(true) }
-    var expandedSeq by remember { mutableStateOf<Long?>(null) }
-    var confirmClear by remember { mutableStateOf(false) }
-    var showReportDialog by remember { mutableStateOf(false) }
+    var expandedSeq by rememberSaveable { mutableStateOf<Long?>(null) }
+    var confirmClear by rememberSaveable { mutableStateOf(false) }
+    var showReportDialog by rememberSaveable { mutableStateOf(false) }
 
     val wdttCount = remember(events, detailedMode) {
         events.count { ev ->
@@ -299,7 +308,13 @@ fun LogsScreen(
                             onClick = { engineFilter = tab },
                             shape = SegmentedButtonDefaults.itemShape(idx, EngineTabFilter.entries.size),
                         ) {
-                            Text(label, maxLines = 1, softWrap = false, fontSize = 12.sp)
+                            Text(
+                                label,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                                fontSize = 12.sp,
+                            )
                         }
                     }
                 }
@@ -403,7 +418,14 @@ fun LogsScreen(
                         )
                     }
                     IconButton(
-                        onClick = { if (events.isNotEmpty()) confirmClear = true },
+                        onClick = {
+                            if (events.isNotEmpty()) {
+                                confirmClear = true
+                            } else {
+                                // Раньше клик по «Очистить» на пустом журнале не давал никакой реакции.
+                                scope.launch { snackbarHostState.showSnackbar("Журнал уже пуст") }
+                            }
+                        },
                         modifier = Modifier.size(36.dp),
                     ) {
                         Icon(
@@ -1022,6 +1044,10 @@ private fun LogEventRow(
                     fontFamily = if (detailedMode) FontFamily.Monospace else FontFamily.Default,
                     fontWeight = if (entry.level == Level.ERROR) FontWeight.SemiBold else FontWeight.Normal,
                     lineHeight = 18.sp,
+                    // Свёрнутая запись с длинным raw-сообщением не растягивает карточку
+                    // на десятки строк; полный текст — по тапу (разворачивание).
+                    maxLines = if (expanded) Int.MAX_VALUE else 6,
+                    overflow = TextOverflow.Ellipsis,
                 )
 
                 AnimatedVisibility(visible = expanded) {
@@ -1031,7 +1057,7 @@ private fun LogEventRow(
                     ) {
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
                         Text(
-                            text = "Источник: ${entry.source} · Категория: ${entry.category.label} · Уровень: ${entry.level}",
+                            text = "Источник: ${entry.source} · Категория: ${entry.category.label} · Уровень: ${levelLabel(entry.level)}",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
