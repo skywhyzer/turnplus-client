@@ -205,6 +205,11 @@ object RawTunEngine {
                 Intent(context.applicationContext, RawTunVpnService::class.java)
             )
         }
+        // START_STICKY-сервис может пережить stopService (гонка со стартом или
+        // потерянное start-состояние) — тогда VPN-сессия и tun0 остаются
+        // поднятыми, а следующий connect конкурирует с ними за интерфейс.
+        // Явный stopSelf() гарантирует onDestroy → closeTun и снятие TUN.
+        runCatching { RawTunVpnService.instance?.stopSelf() }
         Log.i(TAG, "raw-tun stopped")
     }
 

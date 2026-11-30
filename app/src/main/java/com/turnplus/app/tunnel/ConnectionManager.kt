@@ -36,6 +36,7 @@ import com.turnplus.engine.universal.UniversalEngine
 import com.turnplus.engine.wdtt.WdttEngine
 import com.turnplus.engine.wdtt.WdttHashEvent
 import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -43,6 +44,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -105,6 +107,21 @@ object ConnectionManager {
         val lastErrorAtMs: Long? = null,
         val lastErrorMessage: String? = null,
         val lastErrorEngine: AppMode? = null,
+        /**
+         * Время последнего ЯВНОГО пользовательского останова (мс от epoch) —
+         * по нему UI строит кулдаун кнопки «Подключить». null — останова не было
+         * либо уже прошло успешное подключение. При самопроизвольном падении
+         * движка (EngineState.Failed) НЕ выставляется, иначе UI включал бы
+         * кулдаун после аварии.
+         */
+        val disconnectAtMs: Long? = null,
+        /**
+         * Время фактического перехода движка в [EngineState.Connected] (мс от
+         * epoch). Хранится здесь, а не в remember UI-экрана: тайл «Длительность»
+         * не обнуляется при переключении вкладок/уходе с экрана. null — туннель
+         * не подключён (сбрасывается при останове); при Failed не трогаем.
+         */
+        val connectedAtMs: Long? = null,
     )
 
     private const val SOURCE = "ConnectionManager"
@@ -120,6 +137,12 @@ object ConnectionManager {
 
     /** Параллелизм реальной проверки серверов (см. [testAll]). */
     private const val TEST_CONCURRENCY = 2
+
+    /** Предел ожидания фактического останова движка после успешного stop(). */
+    private const val ENGINE_STOP_WAIT_MS = 8_000L
+
+    /** Шаг опроса [VpnEngine.state] в ожидании останова. */
+    private const val ENGINE_STOP_POLL_MS = 100L
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
@@ -251,8 +274,15 @@ object ConnectionManager {
             }
         }
 
-        // d) движок по режиму + обязательная подготовка перед start().
+        // d) движок по режиму + гарантия «чистого» старта: полуживой движок
+        // (или движок предыдущего режима) сначала тихо гасим и ждём останова —
+        // иначе новый start гонится с ним за UDP-порт/WG/TUN и «не открывается».
         val engine = engineFor(mode, appContext)
+        prepareEngineForCleanStart(engine)
+        // Ссылку на движок держим с этого момента: если connect отменят посреди
+        // запуска (onDestroy/TunnelService cleanup), disconnect должен знать,
+        // что гасить, даже когда start() не успел вернуться.
+        activeEngine = engine
         when (mode) {
             AppMode.WDTT -> {
                 (engine as WdttEngine).tunParams = settings.tunParams()
@@ -278,12 +308,17 @@ object ConnectionManager {
         }
         subscribeEngine(engine, mode)
 
-        // f) запуск + обновление активного выбора.
+        // f) запуск + обновление активного выбора. CancellationException отсюда
+        // пробрасываем как есть: activeEngine уже указывает на движок, и cleanup
+        // (onDestroy/STOP сервиса) остановит начавший подниматься рантайм.
         val startResult = engine.start(config)
         if (startResult.isFailure) {
             val err = startResult.exceptionOrNull()?.message ?: "unknown"
             AppLogger.error(SOURCE, "Движок ${modeLabel(mode)} не запустился: $err")
             recordError(mode, err)
+            // Неудачный старт: активного движка нет (полуживой движок гасится
+            // в prepareEngineForCleanStart перед следующим подключением).
+            if (activeEngine === engine) activeEngine = null
             return@withLock startResult
         }
         activeEngine = engine
@@ -293,6 +328,8 @@ object ConnectionManager {
                 mode = mode,
                 selectedServerName = entry.displayName,
                 latencyMs = entry.latencyMs,
+                // Новое успешное подключение снимает кулдаун кнопки «Подключить».
+                disconnectAtMs = null,
             )
         }
         AppLogger.info(
@@ -302,24 +339,142 @@ object ConnectionManager {
         Result.success(Unit)
     }
 
-    /** Остановка активного туннеля. Безопасна при отсутствии подключения. */
-    suspend fun disconnect(): Result<Unit> {
+    /**
+     * Остановка активного туннеля. Безопасна при отсутствии подключения:
+     * повторный вызов (двойное «Отключить», ACTION_STOP от сервиса, cleanup
+     * после явного disconnect) — тихий успех без ошибки в лог и без Failed
+     * в [UiState].
+     *
+     * Выполняется под тем же [connectMutex], что и [connect]: иначе
+     * параллельные connect/disconnect гоняют один движок-синглтон
+     * (диагностированная причина «не закрывается / не открывается»).
+     *
+     * После успешного stop() дожидается фактического останова
+     * ([awaitEngineStopped]) и только затем сбрасывает [activeEngine]: быстрые
+     * «Отключить» -> «Подключить» иначе ловят движок в полузапущенном teardown.
+     */
+    suspend fun disconnect(): Result<Unit> = connectMutex.withLock {
         val engine = activeEngine
         if (engine == null) {
-            AppLogger.info(SOURCE, "Туннель не активен — stop не требуется")
-            return Result.success(Unit)
+            // Уже остановлен — тихий успех (ни ошибки, ни Failed в UiState).
+            return@withLock Result.success(Unit)
         }
-        val result = engine.stop()
+        // Явный останов после аварии движка не должен включать кулдаун в UI:
+        // «живым» считаем только реально работающий/подключающийся движок.
+        val wasAlive = engine.isRunning ||
+            engine.state.value is EngineState.Connected ||
+            engine.state.value is EngineState.Connecting
+        val result: Result<Unit> = try {
+            engine.stop()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            AppLogger.error(SOURCE, "Ошибка остановки туннеля: ${e.message ?: e.javaClass.simpleName}")
+            Result.failure(e)
+        }
         if (result.isFailure) {
             val err = result.exceptionOrNull()?.message ?: "unknown"
             AppLogger.error(SOURCE, "Ошибка остановки туннеля: $err")
-        } else {
-            AppLogger.info(SOURCE, "Туннель остановлен")
+            // Реальный останов не подтверждён — activeEngine сохраняем, чтобы
+            // следующий disconnect повторил попытку.
+            return@withLock result
         }
+        awaitEngineStopped(engine)
+        // Сброс активного движка: повторный connect не должен видеть мёртвый
+        // движок как активный/«уже запущенный».
+        if (activeEngine === engine) activeEngine = null
         // Явное отключение убирает профиль восстановления: рестарты системы
         // больше не поднимают туннель, пока пользователь не попросит снова.
         lastAppContext?.let { clearActiveSelection(it) }
-        return result
+        _uiState.update {
+            it.copy(
+                engineState = EngineState.Stopped,
+                // Статистика остановленной сессии не должна висеть в UI.
+                stats = null,
+                connectedAtMs = null,
+                disconnectAtMs = if (wasAlive) System.currentTimeMillis() else it.disconnectAtMs,
+            )
+        }
+        AppLogger.info(SOURCE, "Туннель остановлен")
+        Result.success(Unit)
+    }
+
+    /**
+     * Гарантия «чистого» старта внутри [connect] (под [connectMutex]):
+     *  - активный движок ДРУГОГО режима (переключение WDTT <-> sing-box) сначала
+     *    гасим: иначе старый туннель продолжает работать, а UI показывает новый;
+     *  - целевой движок, если он всё ещё [VpnEngine.isRunning], гасим тоже:
+     *    подключение поверх полуживого движка дерётся с ним за порт/WG/TUN.
+     */
+    private suspend fun prepareEngineForCleanStart(engine: VpnEngine) {
+        val previous = activeEngine
+        if (previous != null && previous !== engine && previous.isRunning) {
+            AppLogger.info(SOURCE, "Перед новым подключением останавливаем движок предыдущего режима")
+            stopEngineQuietly(previous)
+        }
+        // Ссылку на целевой движок ставим ДО его остановки: если connect отменят
+        // посреди teardown, disconnect/cleanup должен найти, что останавливать.
+        activeEngine = engine
+        if (engine.isRunning) {
+            AppLogger.info(SOURCE, "Движок ещё работает — останавливаем перед новым подключением")
+            stopEngineQuietly(engine)
+        }
+    }
+
+    /** Тихо гасит движок перед стартом: ошибка только в лог, ожидание — [awaitEngineStopped]. */
+    private suspend fun stopEngineQuietly(engine: VpnEngine) {
+        val result: Result<Unit> = try {
+            engine.stop()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+        if (result.isFailure) {
+            AppLogger.warn(
+                SOURCE,
+                "Остановка движка перед стартом не удалась: " +
+                    (result.exceptionOrNull()?.message ?: "unknown"),
+            )
+        }
+        awaitEngineStopped(engine)
+    }
+
+    /**
+     * Дожидается фактического останова движка после успешного stop():
+     * опрос [VpnEngine.state] до [EngineState.Stopped]/[EngineState.Idle],
+     * таймаут [ENGINE_STOP_WAIT_MS].
+     *
+     * Уже мёртвый движок (isRunning=false и state=Failed после аварии) считаем
+     * остановленным: ждать нечего, а 8-секундная пауза на пути «стоп после
+     * аварии» недопустима. При таймауте — только warning: stop() уже прошёл
+     * успешно, поэтому результат disconnect/connect не меняем.
+     */
+    private suspend fun awaitEngineStopped(
+        engine: VpnEngine,
+        timeoutMs: Long = ENGINE_STOP_WAIT_MS,
+    ) {
+        if (isEngineStopped(engine)) return
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            delay(ENGINE_STOP_POLL_MS)
+            if (isEngineStopped(engine)) return
+        }
+        AppLogger.warn(
+            SOURCE,
+            "Движок не подтвердил остановку за $timeoutMs мс " +
+                "(isRunning=${engine.isRunning}) — продолжаем",
+        )
+    }
+
+    /** Движок остановлен: процесс/ядро не работает и состояние терминальное. */
+    private fun isEngineStopped(engine: VpnEngine): Boolean {
+        if (engine.isRunning) return false
+        return when (engine.state.value) {
+            EngineState.Stopped, EngineState.Idle -> true
+            is EngineState.Failed -> true // аварийное завершение: процесса уже нет
+            else -> false
+        }
     }
 
     /** Движок текущего режима (по AppSettings); подписывает лог-коллектор. */
@@ -368,12 +523,26 @@ object ConnectionManager {
                             lastErrorAtMs = System.currentTimeMillis(),
                             lastErrorMessage = state.message,
                             lastErrorEngine = mode,
+                            // connectedAtMs при аварии не трогаем (контракт с UI):
+                            // тайл «Длительность» не должен «прыгать» после ошибки.
                         )
                         EngineState.Connected -> current.copy(
                             engineState = state,
+                            // Метку ставим только на ПЕРЕХОДЕ в Connected, чтобы
+                            // повторные эмиссии того же состояния её не сдвигали.
+                            connectedAtMs = if (current.engineState is EngineState.Connected) {
+                                current.connectedAtMs
+                            } else {
+                                System.currentTimeMillis()
+                            },
                             lastErrorAtMs = null,
                             lastErrorMessage = null,
                             lastErrorEngine = null,
+                        )
+                        EngineState.Stopped, EngineState.Idle -> current.copy(
+                            engineState = state,
+                            // Останов: длительность сессии обнуляется.
+                            connectedAtMs = null,
                         )
                         else -> current.copy(engineState = state)
                     }

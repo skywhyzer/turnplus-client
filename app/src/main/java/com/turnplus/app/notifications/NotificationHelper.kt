@@ -1,13 +1,14 @@
 // Перенесено из qWDTT (SpaceNeuroX/proxy-turn-vk-android), GPL-3.0.
 // Адаптация: TURNPLUS Client — канал "turnplus_tunnel", smallIcon
 // android.R.drawable.ic_lock_lock, minSdk 29 (ветки <26 из qWDTT убраны);
-// addAction "Отключить" здесь НЕ добавляется — его подключает TunnelService
-// через собственный PendingIntent.
+// contentIntent (тап по уведомлению) и action "Отключить" (stopIntent) —
+// опциональные параметры, их передаёт TunnelService.
 package com.turnplus.app.notifications
 
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -74,12 +75,19 @@ object NotificationHelper {
 
     /**
      * Базовая notification статуса туннеля для FGS. VISIBILITY_PUBLIC, silent,
-     * ongoing. Кнопка «Отключить» (PendingIntent) добавляется вызывающим
-     * TunnelService поверх этого builder'а — здесь её намеренно нет.
+     * ongoing. Опционально: [contentIntent] — открытие приложения по тапу,
+     * [stopIntent] — действие «Отключить» в шторке. Оба по умолчанию null,
+     * поэтому старые вызовы без них остаются совместимыми.
      */
-    fun buildTunnelNotification(context: Context, title: String, text: String): Notification {
+    fun buildTunnelNotification(
+        context: Context,
+        title: String,
+        text: String,
+        contentIntent: PendingIntent? = null,
+        stopIntent: PendingIntent? = null,
+    ): Notification {
         ensureTunnelChannel(context)
-        return NotificationCompat.Builder(context, TUNNEL_CHANNEL_ID)
+        val builder = NotificationCompat.Builder(context, TUNNEL_CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_lock_lock)
             .setContentTitle(title)
             .setContentText(text)
@@ -88,7 +96,15 @@ object NotificationHelper {
             .setSilent(true)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
-            .build()
+        if (contentIntent != null) builder.setContentIntent(contentIntent)
+        if (stopIntent != null) {
+            builder.addAction(
+                android.R.drawable.ic_menu_close_clear_cancel,
+                "Отключить",
+                stopIntent,
+            )
+        }
+        return builder.build()
     }
 
     /** Открывает настройки уведомлений приложения. */

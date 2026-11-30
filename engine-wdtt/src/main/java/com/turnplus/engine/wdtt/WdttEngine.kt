@@ -138,10 +138,11 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
 
         private const val STALE_STATS_MS = 90_000L
         private const val HEALTH_CHECK_GRACE_MS = 120_000L
+        /** Сколько ждём подъёма TUN/WG до перевода «Подключение…» в ошибку. */
+        private const val CONNECT_TIMEOUT_MS = 40_000L
         private const val MIN_RECONNECT_INTERVAL_MS = 10_000L
         private const val ERROR_COUNTER_RESET_MS = 60_000L
         private const val MAX_RESTART_BACKOFF_SEC = 30
-        private const val CONNECT_STOP_GRACE_MS = 2_500L
         private const val LOG_REPLAY = 64
         private const val PING_TIMEOUT_MS = 90_000L
         /** Имя потока единственного JNI-исполнителя libwg-go (видно в tombstone/ANR). */
@@ -274,9 +275,6 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
     @Volatile
     private var screenOn = true
 
-    @Volatile
-    private var connectingStartedAtMs = 0L
-
     /** Счётчики circuit-breaker (дословный перенос из qWDTT). */
     private var floodCount = 0
     private var mismatchCount = 0
@@ -390,18 +388,32 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
     /**
      * Внутренний запуск (вызывается и из [start], и из переподключений
      * watchdog/restartTransport — там running уже сброшен).
+     *
+     * [expectedEpoch] — поколение сессии намерения: переподключение передаёт
+     * поколение, снятое ДО ожидания [reconnectMutex]/остановки транспорта. Если
+     * за это время прошёл stop() — новый Go-рантайм не поднимаем (иначе туннель
+     * «воскресает» после того, как пользователь его остановил).
      */
-    private suspend fun startWdtt(rawParams: WdttParams): Result<Unit> = withContext(Dispatchers.IO) {
+    private suspend fun startWdtt(
+        rawParams: WdttParams,
+        expectedEpoch: Int = stopEpoch.get(),
+    ): Result<Unit> = withContext(Dispatchers.IO) {
         startMutex.withLock {
-            startWdttLocked(rawParams)
+            startWdttLocked(rawParams, expectedEpoch)
         }
     }
 
-    private suspend fun startWdttLocked(rawParams: WdttParams): Result<Unit> {
+    private suspend fun startWdttLocked(rawParams: WdttParams, sessionEpoch: Int): Result<Unit> {
         val params = rawParams.copy(deviceId = resolveDeviceId(rawParams.deviceId))
-        // Поколение на входе: stop() во время подключения должен прервать запуск,
-        // а не дать Go-процессу/транспорту подняться после teardown.
-        val sessionEpoch = stopEpoch.get()
+        // Поколение уже сменилось, пока ждали startMutex: сессию остановили —
+        // поднимать процесс/транспорт после teardown нельзя. Состояние Stopped
+        // (а не Failed): это штатный пользовательский останов, ошибки в UI нет.
+        if (stopEpoch.get() != sessionEpoch) {
+            emitLog("start_cancelled", "Подключение отменено", 50)
+            running = false
+            _state.value = EngineState.Stopped
+            return Result.failure(IllegalStateException("Подключение отменено"))
+        }
 
         // --- Сброс счётчиков/фаз (как не-switching-ветка start() qWDTT) ---
         floodCount = 0
@@ -420,7 +432,6 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
         stopping = false
         stopDone.set(false)
         pausedByUser = false
-        connectingStartedAtMs = System.currentTimeMillis()
         running = false
         _state.value = EngineState.Connecting("DNS")
         _stats.value = EngineStats(summary = "Подключение…")
@@ -588,6 +599,16 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
             _stats.value = EngineStats(summary = "Ожидание данных...")
             startLogReader()
             startWatchdog(params)
+
+            // stop() мог пройти между проверкой поколения и стартом процесса:
+            // сессия уже свёрнута, поэтому новый Go-процесс/транспорт сразу гасим
+            // штатным teardown (под stopMutex — без гонки с параллельным stop()),
+            // иначе туннель «воскресает» после явного останова («не закрывается»).
+            if (stopEpoch.get() != sessionEpoch) {
+                emitLog("start_cancelled", "Подключение отменено", 50)
+                internalStop(failure = null)
+                return Result.failure(IllegalStateException("Подключение отменено"))
+            }
 
             Log.i(TAG, "Go-процесс запущен: mode=${params.connectionMode.cliValue}")
             Result.success(Unit)
@@ -822,9 +843,16 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
                             if (active > 0) {
                                 lastActiveAtMs = now
                                 wrapAuthTimeoutCount = 0
-                                // Страховка: воркеры работают — туннель точно жив,
-                                // даже если транспортное событие (WG/RAW/SOCKS) не пришло.
-                                if (_state.value is EngineState.Connecting) {
+                                // Страховка: воркеры работают — транспорт жив, даже если
+                                // событие WG/RAW/SOCKS не распознано. Только для SOCKS:
+                                // в RAW/VPN-режимах VK TURN поднимается ЗАДОЛГО до TUN/
+                                // WireGuard, и «активные воркеры» не означают готовность.
+                                // Диагностировано: статус «Подключено» при i/o timeout
+                                // RAWCONF — пользователь видел подключение без TUN и
+                                // без трафика («затупы»).
+                                if (_state.value is EngineState.Connecting &&
+                                    currentParams?.connectionMode == WdttConnectionMode.SOCKS
+                                ) {
                                     _state.value = EngineState.Connected
                                 }
                             }
@@ -1607,6 +1635,22 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
             var zeroWorkersSince = 0L
             delay(10_000) // Даём 10 сек на старт
             while (isActive && running) {
+                // Таймаут подключения: TUN/WireGuard обязан подняться за
+                // CONNECT_TIMEOUT_MS. Без него недоступный VPS (RAWCONF
+                // i/o timeout) держал UI в «Подключение…» бесконечно —
+                // диагностированное «зависание» создания туннеля.
+                val stateNow = _state.value
+                if (
+                    stateNow is EngineState.Connecting &&
+                    processStartedAtMs > 0L &&
+                    !captchaPending &&
+                    System.currentTimeMillis() - processStartedAtMs > CONNECT_TIMEOUT_MS
+                ) {
+                    val reason = "Не удалось подключиться: сервер не ответил за ${CONNECT_TIMEOUT_MS / 1000} с"
+                    emitLog("connect_timeout", "❌ $reason", 99, isError = true)
+                    internalStop(failure = EngineState.Failed(reason))
+                    return@launch
+                }
                 val proc = process
                 if (proc == null || !proc.isAlive) {
                     // Go-процесс мёртв! применяем экспоненциальный бэкофф перед перезапуском
@@ -1746,13 +1790,20 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
                     resetTransportTrafficHealth()
                     running = false
 
-                    val result = startWdtt(params)
+                    // Поколение сессии фиксировано ДО ожидания reconnectMutex и
+                    // остановки транспорта — startWdttLocked сверит его под startMutex
+                    // и не поднимет рантайм после прошедшего stop().
+                    val result = startWdtt(params, sessionEpoch)
                     if (result.isSuccess) {
                         when (params.connectionMode) {
                             WdttConnectionMode.RAW_TUNNEL -> awaitRawTunReady()
                             WdttConnectionMode.VPN -> awaitWireGuardReady()
                             WdttConnectionMode.SOCKS -> Unit // [SOCKS] listening придёт через reader
                         }
+                    } else if (stopEpoch.get() != sessionEpoch) {
+                        // Пока переподключались, сессию остановил пользователь/teardown:
+                        // не превращаем штатный останов в Failed-ошибку в UI.
+                        emitLog("reconnect_cancelled", "Переподключение отменено: сессия остановлена", 50)
                     } else {
                         handleReconnectFailed(result.exceptionOrNull()?.readableMessage() ?: "start failed")
                     }
@@ -1842,16 +1893,12 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
     // ==================== stop ====================
 
     override suspend fun stop(): Result<Unit> {
-        // Перенос CONNECT_STOP_GRACE_MS из qWDTT: STOP в первые секунды после
-        // «Подключить» игнорируется, чтобы системные автостопы не убивали
-        // только что начавшийся вход в звонок.
-        if (!running && _state.value is EngineState.Connecting) {
-            val age = System.currentTimeMillis() - connectingStartedAtMs
-            if (age in 0 until CONNECT_STOP_GRACE_MS) {
-                Log.w(TAG, "Ignoring STOP during connect grace (${age}ms)")
-                return Result.success(Unit)
-            }
-        }
+        // Грациозное «игнорирование STOP в первые секунды после connect» из qWDTT
+        // здесь намеренно УБРАНО: в TURNPLUS это прямой пользовательский жест
+        // («Отключить»/«Отменить подключение», ACTION_STOP из уведомления,
+        // cleanup сервиса). Игнорирование оставляло запуск жить после останова —
+        // диагностированная причина жалобы «туннель не закрывается»: движок
+        // продолжал подниматься, а UI уже считал его остановленным.
         return internalStop(failure = null)
     }
 
@@ -1900,7 +1947,14 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
 
             withContext(Dispatchers.IO) {
                 runCatching { stopGoProcessGracefully() }
-                if (paramsSnapshot?.connectionMode == WdttConnectionMode.RAW_TUNNEL) {
+                // RAW TUN гасим не только по снапшоту параметров: к моменту
+                // останова currentParams мог быть потерян, но VPN-сервис и tun0
+                // при этом живы. Лишний идемпотентный stop() безвреден, а
+                // оставленный RAW-интерфейс ломает следующий connect.
+                val rawWasUsed = paramsSnapshot?.connectionMode == WdttConnectionMode.RAW_TUNNEL ||
+                    RawTunEngine.running ||
+                    RawTunVpnService.instance != null
+                if (rawWasUsed) {
                     runCatching { RawTunEngine.stop(appContext) }
                 }
                 // JNI-стоп libwg-go — ровно один раз на сессию и только на выделенном
@@ -1930,11 +1984,24 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
         stopGoProcessGracefully()
     }
 
-    /** STOP в stdin → SIGTERM → SIGKILL (перенос stopGoProcessGracefully, строки 1646-1679). */
+    /**
+     * STOP в stdin → SIGTERM → SIGKILL, затем добивает осиротевшие Go-процессы
+     * (перенос stopGoProcessGracefully, строки 1646-1679).
+     *
+     * Осиротевшие процессы остаются, когда ссылка [process] уже потеряна
+     * (аварийный reader, перезапуск транспорта) или когда Go-процесс
+     * проигнорировал SIGTERM. Они держат raw TUN fd и локальный порт:
+     * диагностировано на устройстве — после «Отключить» висели два
+     * libwdtt.so, tun0 не снимался («туннель не закрывается»), а следующий
+     * connect конкурировал за 127.0.0.1:9000 («затупы» при подключении).
+     */
     private fun stopGoProcessGracefully() {
         val proc = process
         process = null
-        if (proc == null) return
+        if (proc == null) {
+            killOrphanGoProcesses()
+            return
+        }
         try {
             proc.outputStream.write("STOP\n".toByteArray(Charsets.UTF_8))
             proc.outputStream.flush()
@@ -1962,6 +2029,41 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
             try {
                 proc.waitFor(1500, TimeUnit.MILLISECONDS)
             } catch (_: Exception) {
+            }
+        }
+        // Даже если tracked-процесс убит штатно, рядом могли остаться сироты,
+        // удерживающие TUN fd и порт. Добиваем их до выхода из teardown.
+        killOrphanGoProcesses()
+    }
+
+    /**
+     * Добивает осиротевшие процессы Go-транспорта (libwdtt.so), которые уже
+     * не отслеживаются ссылкой [process] и держат raw TUN fd / локальный порт.
+     *
+     * Процессы того же uid читаются через /proc без root. Признак «наш»:
+     * в cmdline есть libwdtt.so и аргумент, который формирует только этот
+     * движок (`-tun-fd-sock @turnplus_tun_fd_…` для raw-режима или
+     * `-listen 127.0.0.1:…`). Чужие процессы с тем же именем библиотеки
+     * не затрагиваются; собственный и tracked-pid исключены.
+     */
+    private fun killOrphanGoProcesses() {
+        val selfPid = android.os.Process.myPid()
+        val procDirs = runCatching { java.io.File("/proc").listFiles() }.getOrNull() ?: return
+        for (dir in procDirs) {
+            val pid = dir.name.toIntOrNull() ?: continue
+            if (pid == selfPid) continue
+            val cmdline = runCatching {
+                java.io.File(dir, "cmdline").readText(Charsets.UTF_8).replace('\u0000', ' ').trim()
+            }.getOrNull()
+            if (cmdline.isNullOrBlank() || !cmdline.contains("libwdtt.so")) continue
+            val ours = cmdline.contains("-tun-fd-sock @turnplus_tun_fd_") ||
+                cmdline.contains("-listen 127.0.0.1:")
+            if (!ours) continue
+            val killed = runCatching { android.os.Process.sendSignal(pid, android.os.Process.SIGNAL_KILL) }
+            if (killed.isSuccess) {
+                Log.w(TAG, "killOrphanGoProcesses: убит осиротевший Go-процесс pid=$pid")
+            } else {
+                Log.w(TAG, "killOrphanGoProcesses: не удалось убить pid=$pid: ${killed.exceptionOrNull()?.message}")
             }
         }
     }

@@ -8,6 +8,7 @@ import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
@@ -237,14 +238,40 @@ class TunnelService : Service() {
      * Повторный startForeground — надёжнее на Android 13+/OEM-прошивках, чем
      * notify() (приём qWDTT): сервис всегда foreground с актуальным текстом.
      * Тип specialUse передаётся на SDK>=34 (объявлен в манифесте).
+     *
+     * В уведомление передаются действия: тап по карточке открывает Activity,
+     * кнопка «Отключить» шлёт сервису ACTION_STOP (иначе из уведомления туннель
+     * не закрыть и пользователь видит «не закрывается»).
      */
     @SuppressLint("MissingForegroundServiceType")
     private fun enterForegroundSafely(text: String) {
-        val notification = runCatching { NotificationHelper.buildTunnelNotification(this, APP_TITLE, text) }
-            .getOrElse { e ->
-                AppLogger.error(SOURCE, "Уведомление не построено: ${e.message}")
-                buildFallbackNotification(text)
-            }
+        // PendingIntent-ы пересоздаются на каждый текст: FLAG_UPDATE_CURRENT
+        // обновляет extras у уже существующих PendingIntent'ов, FLAG_IMMUTABLE —
+        // обязателен на Android 12+.
+        val contentIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, com.turnplus.app.MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val stopIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, TunnelService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val notification = runCatching {
+            NotificationHelper.buildTunnelNotification(
+                this,
+                APP_TITLE,
+                text,
+                contentIntent,
+                stopIntent,
+            )
+        }.getOrElse { e ->
+            AppLogger.error(SOURCE, "Уведомление не построено: ${e.message}")
+            buildFallbackNotification(text, contentIntent, stopIntent)
+        }
         runCatching {
             if (Build.VERSION.SDK_INT >= 34) {
                 startForeground(
@@ -260,8 +287,16 @@ class TunnelService : Service() {
         }
     }
 
-    /** Резервное уведомление, если NotificationHelper недоступен/упал. */
-    private fun buildFallbackNotification(text: String): Notification {
+    /**
+     * Резервное уведомление, если NotificationHelper недоступен/упал: тап
+     * открывает Activity, кнопка «Отключить» шлёт ACTION_STOP (без них из
+     * аварийного уведомления туннель не закрыть).
+     */
+    private fun buildFallbackNotification(
+        text: String,
+        contentIntent: PendingIntent,
+        stopIntent: PendingIntent,
+    ): Notification {
         val nm = getSystemService(NotificationManager::class.java)
         if (nm != null) {
             nm.createNotificationChannel(
@@ -273,6 +308,8 @@ class TunnelService : Service() {
             .setContentText(text)
             .setSmallIcon(R.drawable.ic_stat_connected)
             .setOngoing(true)
+            .setContentIntent(contentIntent)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Отключить", stopIntent)
             .build()
     }
 
@@ -405,8 +442,13 @@ class TunnelService : Service() {
         }
         networkCallback = null
         releaseLocks()
-        val engine = engineRef ?: ConnectionManager.activeEngineSnapshot()
-        if (engine != null && engine.isRunning) {
+        // Cleanup нужен и когда connect ещё в пути: ConnectionManager держит
+        // activeEngine с самого начала запуска, поэтому disconnect дождётся
+        // connectMutex и погасит полуподнятый движок (иначе туннель остаётся
+        // жить после уничтожения сервиса — «не закрывается»).
+        val active = ConnectionManager.activeEngineSnapshot()
+        val engine = engineRef ?: active
+        if (engine != null && (engine.isRunning || active != null)) {
             cleanupScope.launch {
                 runCatching { withTimeout(STOP_TIMEOUT_MS) { ConnectionManager.disconnect() } }
                     .onSuccess { AppLogger.info(SOURCE, "Движок остановлен (cleanup)") }
