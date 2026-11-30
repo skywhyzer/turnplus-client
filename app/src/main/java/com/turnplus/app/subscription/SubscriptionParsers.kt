@@ -15,7 +15,7 @@ import java.time.ZoneOffset
 import java.util.Base64
 
 /** Имя подписки, если источник не передал метаданных. */
-private const val DEFAULT_SUBSCRIPTION_NAME = "Импорт"
+internal const val DEFAULT_SUBSCRIPTION_NAME = "Импорт"
 
 /** Максимум уровней вложенного base64 при авто-детекте. */
 private const val MAX_BASE64_DEPTH = 2

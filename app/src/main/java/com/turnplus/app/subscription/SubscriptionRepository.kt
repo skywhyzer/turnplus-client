@@ -44,6 +44,9 @@ import java.util.concurrent.TimeUnit
 /** DataStore подписок (паттерн по образцу ProfilesStore из qWDTT). */
 private val Context.subscriptionsDataStore by preferencesDataStore("subscriptions")
 
+/** Имя-заглушка, пока авто-название не определено (пользователь имя не задавал). */
+private const val DEFAULT_FALLBACK_NAME = "Подписка"
+
 /** Событие успешного обновления подписки — слушатели синхронизируют свои серверы. */
 data class SubscriptionUpdateEvent(
     val subscriptionId: String,
@@ -64,6 +67,11 @@ interface SubscriptionUpdateListener {
  * Репозиторий подписок: хранение метаданных (DataStore), скачивание (OkHttp),
  * разбор (detectAndParse) и рассылка результатов. Серверы хранит ServerRegistry —
  * здесь только события.
+ *
+ * Именование подписки: имя, заданное пользователем, неприкосновенно и имеет приоритет;
+ * если имя не задано — берётся явное имя из содержимого подписки (subscriptionName/groupName,
+ * «#SUBSCRIBE …»), и только затем — авто-название по странам серверов. Авто-догадка никогда
+ * не перезаписывает имя, пришедшее из контента или от пользователя.
  */
 class SubscriptionRepository(context: Context) {
 
@@ -79,7 +87,6 @@ class SubscriptionRepository(context: Context) {
         private fun kindKey(id: String) = stringPreferencesKey("sub_kind_$id")
         private fun autoNamedKey(id: String) = booleanPreferencesKey("sub_auto_named_$id")
 
-        private const val DEFAULT_FALLBACK_NAME = "Подписка"
         private const val MAX_GEO_RESOLVE_HOSTS = 6
         private const val USER_AGENT = "TURNPLUS-Subscription/1.0"
         private const val FALLBACK_UNIVERSAL_UA = "v2rayNG/1.9.16"
@@ -135,7 +142,9 @@ class SubscriptionRepository(context: Context) {
      * Добавляет подписку (http/https URL для TURNPLUS / VLESS / Hysteria2) или прямой доступ
      * (`wdtt://`, `qwdtt://`, `vless://`, `hysteria2://`, список ссылок, base64, JSON)
      * и сразу выполняет первичный импорт.
-     * Если [name] пустое, пытается автоматически назвать запись по стране сервера (через GeoIP).
+     * Имя, заданное в [name], сохраняется без изменений и имеет приоритет. Если [name] пустое,
+     * запись называется именем из содержимого подписки (subscriptionName/groupName, «#SUBSCRIBE …»),
+     * и только если контент имени не передал — авто-именем по стране серверов (через GeoIP).
      * Для удалённых URL ошибка скачивания НЕ отменяет добавление: она записывается в lastSyncError.
      */
     suspend fun addSubscription(name: String, url: String): Subscription {
@@ -156,10 +165,11 @@ class SubscriptionRepository(context: Context) {
                 userProvidedName = userProvidedName,
                 isSingleDirectImport = detected.parsed.servers.size == 1,
             )
+            val contentName = explicitContentName(enriched)
             val resolvedName = if (userProvidedName.isNotEmpty()) {
                 userProvidedName
             } else {
-                resolveAutoSubscriptionName(enriched)
+                contentName.ifEmpty { resolveAutoSubscriptionName(enriched) }
             }
             val id = UUID.randomUUID().toString()
             dataStore.edit { prefs ->
@@ -172,7 +182,9 @@ class SubscriptionRepository(context: Context) {
                 prefs[lastSyncAtKey(id)] = System.currentTimeMillis()
                 prefs[lastSyncErrorKey(id)] = ""
                 prefs[kindKey(id)] = detected.formatKey
-                prefs[autoNamedKey(id)] = userProvidedName.isEmpty() && resolvedName.isEmpty()
+                // Имя из контента фиксируем как стабильное (как заданное пользователем);
+                // маркер «авто» остаётся только у догадки, которую можно улучшить при обновлении.
+                prefs[autoNamedKey(id)] = userProvidedName.isEmpty() && contentName.isEmpty()
             }
             notifyUpdated(id, enriched)
             return getSubscriptionOnce(id)
@@ -241,27 +253,59 @@ class SubscriptionRepository(context: Context) {
     /**
      * Обновляет одну подписку: скачивание (или локальный переразбор для прямых ссылок)
      * → обогащение GeoIP → сохранение счётчика/времени → событие слушателям.
+     *
+     * Имя: заданное пользователем (или зафиксированное из контента) никогда не перезаписывается.
+     * Управляемое авто-имя обновляется только в двух случаях: источник прислал явное имя
+     * (заменяет догадку по странам и фиксируется) либо имя ещё не определено («Подписка»),
+     * чтобы первичный импорт удалённой подписки получил авто-название.
      */
     suspend fun refreshSubscription(id: String): ParsedSubscription {
         val subscription = getSubscriptionOnce(id)
             ?: throw SubscriptionParseException("Подписка не найдена")
         try {
             val detected = fetchAndDetect(subscription)
-            val isAutoNamed = dataStore.data.first()[autoNamedKey(id)] == true
+            val prefsSnapshot = dataStore.data.first()
+            val isAutoNamed = prefsSnapshot[autoNamedKey(id)] == true
+            // Записи прежних версий: авто-имя по странам сохранилось без маркера «авто»
+            // и застыло. Распознаём такой шаблон, чтобы поднять имя из контента.
+            val isLegacyAutoName = isLegacyStaleAutoName(prefsSnapshot, subscription)
+            val nameIsAuto = isAutoNamed || isLegacyAutoName
+            val contentName = explicitContentName(detected.parsed)
             val enriched = enrichSubscriptionWithGeo(
                 parsed = detected.parsed,
-                userProvidedName = if (isAutoNamed) "" else subscription.name,
+                userProvidedName = if (nameIsAuto) "" else subscription.name,
                 isSingleDirectImport = !isRemoteSubscriptionUrl(subscription.url) && detected.parsed.servers.size == 1,
             )
-            val autoResolvedName = if (isAutoNamed) resolveAutoSubscriptionName(enriched) else ""
+            // Явное имя из контента приоритетнее гео-догадки; уже установленное авто-имя
+            // без имени в контенте не пересчитываем — имя не должно «прыгать» при обновлениях.
+            val updatedName = when {
+                !nameIsAuto -> ""
+                contentName.isNotEmpty() -> contentName
+                subscription.name.isBlank() || subscription.name == DEFAULT_FALLBACK_NAME ->
+                    resolveAutoSubscriptionName(enriched)
+                else -> ""
+            }
             dataStore.edit { prefs ->
                 prefs[serverCountKey(id)] = enriched.servers.size
                 prefs[lastSyncAtKey(id)] = System.currentTimeMillis()
                 prefs[lastSyncErrorKey(id)] = ""
                 prefs[kindKey(id)] = detected.formatKey
-                if (prefs[autoNamedKey(id)] == true && autoResolvedName.isNotEmpty()) {
-                    prefs[nameKey(id)] = autoResolvedName
-                    prefs.remove(autoNamedKey(id))
+                // Имя могли изменить параллельно (переименование или другое обновление) —
+                // в этом случае решение, принятое по снимку выше, уже неактуально.
+                if (prefs[nameKey(id)] == subscription.name) {
+                    if (updatedName.isNotEmpty() && updatedName != subscription.name) {
+                        prefs[nameKey(id)] = updatedName
+                    }
+                    if (nameIsAuto) {
+                        if (contentName.isNotEmpty()) {
+                            // Имя из контента зафиксировано — дальше как заданное пользователем.
+                            prefs.remove(autoNamedKey(id))
+                        } else {
+                            // Догадка (по странам) остаётся управляемой: если провайдер позже
+                            // пришлёт явное имя, обновление его подхватит.
+                            prefs[autoNamedKey(id)] = true
+                        }
+                    }
                 }
             }
             notifyUpdated(id, enriched)
@@ -292,12 +336,20 @@ class SubscriptionRepository(context: Context) {
     /**
      * Обновляет все удалённые http(s)-подписки, чей lastSyncAt старше [intervalMs]
      * (или никогда не обновлявшиеся). Локальные прямые ключи пропускаются.
+     *
+     * Дополнительно принудительно обновляет записи прежних версий с застывшим авто-именем
+     * по странам: одно обновление поднимает имя из содержимого подписки, после чего
+     * запись получает маркер авто-имени и больше не требует принудительного обновления.
      */
     suspend fun autoRefreshIfDue(now: Long, intervalMs: Long) {
+        val prefsSnapshot = dataStore.data.first()
         val dueIds = subscriptions().first()
             .filter {
-                isRemoteSubscriptionUrl(it.url) &&
-                    (it.lastSyncAt == 0L || now - it.lastSyncAt >= intervalMs)
+                isRemoteSubscriptionUrl(it.url) && (
+                    it.lastSyncAt == 0L ||
+                        now - it.lastSyncAt >= intervalMs ||
+                        isLegacyStaleAutoName(prefsSnapshot, it)
+                    )
             }
             .map { it.id }
         for (id in dueIds) {
@@ -314,6 +366,14 @@ class SubscriptionRepository(context: Context) {
     // -----------------------------------------------------------------------
     // Внутреннее
     // -----------------------------------------------------------------------
+
+    /**
+     * Признак записи прежних версий: авто-имя по странам сохранено без маркера «авто»
+     * и застыло. Такое имя можно один раз обновить из содержимого подписки.
+     */
+    private fun isLegacyStaleAutoName(prefs: Preferences, subscription: Subscription): Boolean =
+        !prefs.contains(autoNamedKey(subscription.id)) &&
+            looksLikeAutoCountryTitle(subscription.name)
 
     /** Скачивание (или локальный разбор для wdtt://, qwdtt://, vless:// и т.п.) + авто-детект формата. */
     private suspend fun fetchAndDetect(subscription: Subscription): DetectedSubscription =
@@ -474,6 +534,54 @@ internal fun isPlaceholderServerName(entry: ServerEntry): Boolean {
         name.startsWith("Hysteria2 ")
 }
 
+/**
+ * Имя, которое придумал сам парсер (а не источник подписки): «Импорт», «Подписка»,
+ * «WDTT <host>», «VLESS <host>», «Hysteria2 <host>». Такое имя нельзя считать
+ * названием подписки — его можно заменить авто-названием по странам.
+ */
+private fun isGeneratedSubscriptionName(name: String): Boolean {
+    val trimmed = name.trim()
+    if (trimmed.isEmpty()) return true
+    if (trimmed == DEFAULT_SUBSCRIPTION_NAME) return true
+    if (trimmed == DEFAULT_FALLBACK_NAME) return true
+    return trimmed.startsWith("WDTT ") ||
+        trimmed.startsWith("VLESS ") ||
+        trimmed.startsWith("Hysteria2 ")
+}
+
+/**
+ * Явное имя подписки из содержимого: `subscriptionName`/`groupName` JSON,
+ * «#SUBSCRIBE <имя>» списка ссылок, `name=` ссылки `qwdtt://config`.
+ * Пустая строка — источник имени не передал (тогда допустима авто-догадка по странам).
+ */
+internal fun explicitContentName(parsed: ParsedSubscription): String {
+    val name = parsed.name.trim()
+    return if (isGeneratedSubscriptionName(name)) "" else name
+}
+
+/** Локализованные (ru) названия всех стран ISO-3166 — для распознавания авто-имени по странам. */
+private val countryDisplayNames: Set<String> by lazy {
+    ('A'..'Z').flatMap { first ->
+        ('A'..'Z').map { second -> countryCodeToDisplayName("$first$second") }
+    }.filter { it.isNotEmpty() }.toSet()
+}
+
+/**
+ * Похоже ли имя на авто-название по странам: «Германия, Финляндия», «Германия, Финляндия (+1)».
+ * Нужно для починки подписок прежних версий: там авто-имя по странам записывалось без маркера
+ * «имя автоматическое» и застывало, поэтому отличить его от заданного пользователем можно только
+ * по шаблону. Считаем авто-именем только склейку из двух стран — ввести такое имя вручную
+ * практически невозможно; одиночное название страны не трогаем (его мог задать пользователь).
+ */
+internal fun looksLikeAutoCountryTitle(name: String): Boolean {
+    val trimmed = name.trim()
+    if (trimmed.isEmpty()) return false
+    val withoutTail = trimmed.replace(Regex("""\s*\(\+\d+\)$"""), "").trim()
+    val parts = withoutTail.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+    if (parts.size != 2) return false
+    return parts.all { it in countryDisplayNames }
+}
+
 internal fun formatCountriesTitle(countryCodes: List<String>): String {
     val names = countryCodes
         .mapNotNull { code ->
@@ -490,13 +598,16 @@ internal fun formatCountriesTitle(countryCodes: List<String>): String {
     }
 }
 
+/**
+ * Имя для подписки, добавленной без имени пользователя.
+ * Приоритет: явное имя из содержимого (subscriptionName/groupName/#SUBSCRIBE) → авто-название
+ * по странам серверов → имя первого сервера. Имя из контента важнее гео-догадки: провайдер
+ * задаёт его осознанно, и «Германия, Финляндия (+1)» не должно затирать бренд подписки.
+ */
 internal fun resolveAutoSubscriptionName(parsed: ParsedSubscription): String {
+    explicitContentName(parsed).takeIf { it.isNotEmpty() }?.let { return it }
     val countryTitle = formatCountriesTitle(parsed.servers.map { it.countryCode })
     if (countryTitle.isNotEmpty()) return countryTitle
-    val metaName = parsed.name.trim()
-    if (metaName.isNotEmpty() && metaName != "Импорт" && metaName != "Подписка") {
-        return metaName
-    }
     return parsed.servers.firstOrNull()?.displayName?.takeIf { it.isNotBlank() } ?: ""
 }
 
