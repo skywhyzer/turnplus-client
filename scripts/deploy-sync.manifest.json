@@ -1,7 +1,7 @@
 {
-    "sourceSha256":  "2f8c7ad56d3d29b27cdd0e86a14a563be4f888580e35f47ae441ecbc27a6eef8",
-    "sourceRev":  "v0.2.0-8-g9de0c22",
-    "targetSha256":  "5f7e057f1d7f20fef7491af594eb0417239723c707bfd240893cc95b1ddeca93",
-    "targetBodySha256":  "0f946bccf67fae80514807bf0a53cf75ca576c455cac8be8a390873435ab9955",
-    "syncedAt":  "2026-11-30T10:37:53Z"
+    "sourceSha256":  "ad8172c973f5dbd65825482e79c96a57becddf88be82124f93da4fd3fb0b8ee7",
+    "sourceRev":  "v0.2.0-9-g897f038",
+    "targetSha256":  "96d5e5973124a3040e35a1177f1153e88b987657115dbcdaab292dadc94e9754",
+    "targetBodySha256":  "67303bd7b5aafacb9cce40df943fb93d6014084c387e7a6424726d1f15a352e8",
+    "syncedAt":  "2026-11-30T11:39:13Z"
 }
