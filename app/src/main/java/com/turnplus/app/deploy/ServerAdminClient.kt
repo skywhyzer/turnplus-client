@@ -249,7 +249,7 @@ object ServerAdminClient {
     }
 
     // -------------------------------------------------------------------------------------------
-    // API агента turnplus-agent (сервер 0.3.0+): HTTPS на server.agentPort, Bearer server.agentToken,
+    // API агента turnplus-agent (сервер 0.4.0+): HTTPS на server.agentPort, Bearer server.agentToken,
     // TLS-пин server.agentCertPin. Транспорт 3-уровневый: TUNNEL → DIRECT → EMERGENCY_VK.
     // -------------------------------------------------------------------------------------------
 
@@ -299,7 +299,11 @@ object ServerAdminClient {
     suspend fun agentRealityInfo(server: ManagedVpsServer, ctx: AgentCallContext): Result<AgentRealityInfo> =
         agentCall(server, ctx, "GET", "/admin/reality").mapCatching { parseAgentRealityInfo(JSONObject(it)) }
 
-    /** POST /admin/reality/rotate-sni: {"auto":true} при manualSni = null/пусто, иначе {"sni":manualSni}. */
+    /**
+     * POST /admin/reality/rotate-sni: {"auto":true} при manualSni = null/пусто, иначе {"sni":manualSni}.
+     * Отдельный увеличенный read-таймаут: авто-ротация пробит с VPS короткий список кандидатов
+     * (24 хоста) и может занять больше стандартных 10 секунд.
+     */
     suspend fun agentRotateSni(
         server: ManagedVpsServer,
         ctx: AgentCallContext,
@@ -307,7 +311,7 @@ object ServerAdminClient {
     ): Result<AgentRotateResult> {
         val sni = manualSni?.trim().orEmpty()
         val payload = if (sni.isEmpty()) JSONObject().put("auto", true) else JSONObject().put("sni", sni)
-        return agentCall(server, ctx, "POST", "/admin/reality/rotate-sni", payload)
+        return agentCall(server, ctx, "POST", "/admin/reality/rotate-sni", payload, longRead = true)
             .mapCatching { parseAgentRotateResult(JSONObject(it)) }
     }
 
@@ -368,6 +372,7 @@ object ServerAdminClient {
         method: String,
         path: String,
         body: JSONObject? = null,
+        longRead: Boolean = false,
     ): Result<String> = withContext(Dispatchers.IO) {
         val routes = AgentRoutePlanner.plan(server, ctx)
         if (routes.isEmpty()) {
@@ -382,7 +387,13 @@ object ServerAdminClient {
         for (route in routes) {
             val attempt = runCatching {
                 val host = resolveRouteHost(server, route)
-                val client = pinnedClient(server.agentCertPin)
+                val client = if (longRead) {
+                    pinnedClient(server.agentCertPin).newBuilder()
+                        .readTimeout(30, TimeUnit.SECONDS)
+                        .build()
+                } else {
+                    pinnedClient(server.agentCertPin)
+                }
                 executeAgentRequest(
                     client = client,
                     base = baseUrl(host, server.agentPort),

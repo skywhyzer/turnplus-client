@@ -1,9 +1,12 @@
-// TURNPLUS Client — app: модели и парсеры ответов HTTPS-агента turnplus-agent (сервер 0.3.0+).
+// TURNPLUS Client — app: модели и парсеры ответов HTTPS-агента turnplus-agent (сервер 0.4.0+;
+// поля pool/in_pool/candidates появились в 0.4.0 — на старых серверах их нет, дефолты безопасные).
 //
 // Контракт JSON (snake_case, как у Admin API движка; camelCase-алиасы принимаются на всякий случай):
 //   GET  /admin/services        -> {"mode":"combo","services":[{"name","active","enabled","version","uptime_sec","mem_bytes"}],"task":{...}}
-//   GET  /admin/reality         -> {"installed","active","version","sni","public_key","short_id","port","users_count","config_ok"}
-//   POST /admin/reality/rotate-sni -> {"ok","sni","applied","probed":[{"host","tls13","h2","x25519","rtt_ms","error"}]}
+//   GET  /admin/reality         -> {"installed","active","version","sni","public_key","short_id","port","users_count","config_ok","candidates":[{"host","pool"}]}
+//   POST /admin/reality/rotate-sni -> {"ok","sni","pool","in_pool","applied","probed":[{"host","pool","tls13","h2","x25519","rtt_ms","err"}]}
+//     (поле ошибки пробы сервер шлёт как "err" — тег json:"err,omitempty" в agent.SNIProbe;
+//      парсер дополнительно принимает алиас "error")
 //   GET  /admin/updates         -> {"targets":{"<target>":{"installed","latest","update_available"}},"task":{...}}
 //   GET  /admin/access          -> {"accesses":[{"id","password","uuid","label","expires_at","wdtt_uri","vless_uri","turnplus","reality"}]}
 //   POST /admin/access          -> тот же объект доступа (возможно в обёртке {"item":{...}})
@@ -60,6 +63,15 @@ data class AgentRealityInfo(
     val port: Int,
     val usersCount: Int,
     val configOk: Boolean,
+    /** Встроенный пул SNI Cheburcheck (сервер 0.4.0+); пуст на старых серверах. */
+    val candidates: List<AgentSniCandidate> = emptyList(),
+)
+
+/** Кандидат SNI из встроенного пула Cheburcheck (GET /admin/reality -> candidates[]). */
+data class AgentSniCandidate(
+    val host: String,
+    /** Метка пула: "global" | "ru"; пусто, если сервер не сообщил. */
+    val pool: String = "",
 )
 
 /** Результат TLS-проверки одного SNI-кандидата. */
@@ -70,6 +82,8 @@ data class AgentSniProbe(
     val x25519: Boolean,
     val rttMs: Int,
     val error: String,
+    /** Метка пула кандидата: "global" | "ru"; пусто для ручных SNI вне пула. */
+    val pool: String = "",
 )
 
 /** Ответ POST /admin/reality/rotate-sni: выбранный SNI, применён ли конфиг и результаты проб. */
@@ -78,6 +92,10 @@ data class AgentRotateResult(
     val sni: String,
     val applied: Boolean,
     val probed: List<AgentSniProbe>,
+    /** Метка пула применённого SNI: "global" | "ru"; пусто для ручных SNI вне пула. */
+    val pool: String = "",
+    /** Применённый SNI входит в проверенный белый список Cheburcheck. */
+    val inPool: Boolean = false,
 )
 
 /** Версии одного обновляемого компонента. */
@@ -150,6 +168,16 @@ fun parseAgentTaskInfo(json: JSONObject?): AgentTaskInfo? {
 /** Разбирает ответ GET /admin/reality. */
 fun parseAgentRealityInfo(json: JSONObject): AgentRealityInfo {
     val src = unwrap(json, "reality", "data")
+    val candidates = mutableListOf<AgentSniCandidate>()
+    val candsArr = src.optJSONArray("candidates")
+    if (candsArr != null) {
+        for (i in 0 until candsArr.length()) {
+            val o = candsArr.optJSONObject(i) ?: continue
+            val host = o.optStringAny("host", "sni")
+            if (host.isBlank()) continue
+            candidates.add(AgentSniCandidate(host = host, pool = o.optStringAny("pool")))
+        }
+    }
     return AgentRealityInfo(
         installed = src.optBooleanAny("installed"),
         active = src.optBooleanAny("active", "is_active"),
@@ -160,6 +188,7 @@ fun parseAgentRealityInfo(json: JSONObject): AgentRealityInfo {
         port = src.optIntAny("port"),
         usersCount = src.optIntAny("users_count", "usersCount", "users"),
         configOk = src.optBooleanAny("config_ok", "configOk"),
+        candidates = candidates,
     )
 }
 
@@ -177,7 +206,8 @@ fun parseAgentRotateResult(json: JSONObject): AgentRotateResult {
                 h2 = o.optBooleanAny("h2", "http2"),
                 x25519 = o.optBooleanAny("x25519", "curve25519"),
                 rttMs = o.optIntAny("rtt_ms", "rttMs", "rtt"),
-                error = o.optStringAny("error"),
+                error = o.optStringAny("err", "error"),
+                pool = o.optStringAny("pool"),
             ),
         )
     }
@@ -186,6 +216,8 @@ fun parseAgentRotateResult(json: JSONObject): AgentRotateResult {
         sni = src.optStringAny("sni"),
         applied = src.optBooleanAny("applied"),
         probed = probed,
+        pool = src.optStringAny("pool"),
+        inPool = src.optBooleanAny("in_pool", "inPool"),
     )
 }
 

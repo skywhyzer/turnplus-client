@@ -121,7 +121,7 @@ data class ManagedVpsServer(
     val realityShortId: String = "",
 ) {
     companion object {
-        const val BUNDLED_SERVER_VERSION = "0.3.0"
+        const val BUNDLED_SERVER_VERSION = "0.4.0"
         const val DEFAULT_BINARY_URL =
             "https://github.com/skywhyzer/turnplus-server/releases/latest/download/turnplus-server-linux-{arch}"
     }

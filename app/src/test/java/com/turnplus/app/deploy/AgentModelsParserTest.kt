@@ -93,12 +93,16 @@ class AgentModelsParserTest {
               "installed": true,
               "active": true,
               "version": "1.8.0",
-              "sni": "dl.google.com",
+              "sni": "google.com",
               "public_key": "xYzPublicKey",
               "short_id": "ab12cd34",
               "port": 443,
               "users_count": 2,
-              "config_ok": true
+              "config_ok": true,
+              "candidates": [
+                {"host": "google.com", "pool": "global"},
+                {"host": "mail.ru", "pool": "ru"}
+              ]
             }
             """.trimIndent(),
         )
@@ -106,12 +110,23 @@ class AgentModelsParserTest {
         assertTrue(info.installed)
         assertTrue(info.active)
         assertEquals("1.8.0", info.version)
-        assertEquals("dl.google.com", info.sni)
+        assertEquals("google.com", info.sni)
         assertEquals("xYzPublicKey", info.publicKey)
         assertEquals("ab12cd34", info.shortId)
         assertEquals(443, info.port)
         assertEquals(2, info.usersCount)
         assertTrue(info.configOk)
+        assertEquals(2, info.candidates.size)
+        assertEquals("google.com", info.candidates[0].host)
+        assertEquals("global", info.candidates[0].pool)
+        assertEquals("mail.ru", info.candidates[1].host)
+        assertEquals("ru", info.candidates[1].pool)
+    }
+
+    @Test
+    fun realityResponseWithoutCandidatesIsSafe() {
+        val info = parseAgentRealityInfo(JSONObject("""{"installed":true,"sni":"google.com","config_ok":true}"""))
+        assertTrue(info.candidates.isEmpty())
     }
 
     @Test
@@ -120,24 +135,29 @@ class AgentModelsParserTest {
             """
             {
               "ok": true,
-              "sni": "dl.google.com",
+              "sni": "google.com",
+              "pool": "global",
+              "in_pool": true,
               "applied": true,
               "probed": [
-                {"host":"dl.google.com","tls13":true,"h2":true,"x25519":true,"rtt_ms":41,"error":""},
-                {"host":"www.microsoft.com","tls13":true,"h2":false,"x25519":true,"rtt_ms":88,"error":""},
-                {"host":"bad.example","tls13":false,"h2":false,"x25519":false,"rtt_ms":0,"error":"timeout"}
+                {"host":"google.com","pool":"global","tls13":true,"h2":true,"x25519":true,"rtt_ms":41},
+                {"host":"www.microsoft.com","pool":"global","tls13":true,"h2":false,"x25519":true,"rtt_ms":88},
+                {"host":"mail.ru","pool":"ru","tls13":false,"h2":false,"x25519":false,"rtt_ms":3000,"err":"dial timeout"}
               ]
             }
             """.trimIndent(),
         )
         val result = parseAgentRotateResult(json)
         assertTrue(result.ok)
-        assertEquals("dl.google.com", result.sni)
+        assertEquals("google.com", result.sni)
         assertTrue(result.applied)
+        assertEquals("global", result.pool)
+        assertTrue(result.inPool)
         assertEquals(3, result.probed.size)
 
         val best = result.probed[0]
-        assertEquals("dl.google.com", best.host)
+        assertEquals("google.com", best.host)
+        assertEquals("global", best.pool)
         assertTrue(best.tls13)
         assertTrue(best.h2)
         assertTrue(best.x25519)
@@ -146,7 +166,70 @@ class AgentModelsParserTest {
 
         val failed = result.probed[2]
         assertFalse(failed.tls13)
-        assertEquals("timeout", failed.error)
+        assertEquals("ru", failed.pool)
+        assertEquals("dial timeout", failed.error)
+    }
+
+    @Test
+    fun rotateSniProbeErrorFieldParsesServerKeyAndAlias() {
+        // Реальный провод: поле ошибки пробы — "err" (json:"err,omitempty" в
+        // agent.SNIProbe); у успешных проб ключа на проводе нет вовсе.
+        val serverForm = parseAgentRotateResult(
+            JSONObject(
+                """
+                {
+                  "ok": true,
+                  "sni": "a.com",
+                  "applied": true,
+                  "probed": [
+                    {"host":"a.com","pool":"global","tls13":true,"h2":true,"x25519":true,"rtt_ms":10},
+                    {"host":"b.com","pool":"ru","tls13":false,"h2":false,"x25519":false,"rtt_ms":3000,"err":"dial timeout"}
+                  ]
+                }
+                """.trimIndent(),
+            ),
+        )
+        assertEquals("", serverForm.probed[0].error)
+        assertEquals("dial timeout", serverForm.probed[1].error)
+        // Алиас "error" тоже принимается (устойчивость к вариациям ответа).
+        val aliasForm = parseAgentRotateResult(
+            JSONObject(
+                """
+                {
+                  "ok": true,
+                  "sni": "a.com",
+                  "applied": true,
+                  "probed": [
+                    {"host":"a.com","tls13":false,"h2":false,"x25519":false,"rtt_ms":0,"error":"reset"}
+                  ]
+                }
+                """.trimIndent(),
+            ),
+        )
+        assertEquals("reset", aliasForm.probed[0].error)
+    }
+
+    @Test
+    fun rotateSniResponseWithoutPoolFieldsIsSafe() {
+        // Старый сервер 0.3.0: полей pool/in_pool нет — дефолты безопасные.
+        val result = parseAgentRotateResult(
+            JSONObject(
+                """
+                {
+                  "ok": true,
+                  "sni": "google.com",
+                  "applied": true,
+                  "probed": [
+                    {"host":"google.com","tls13":true,"h2":true,"x25519":true,"rtt_ms":30,"error":""}
+                  ]
+                }
+                """.trimIndent(),
+            ),
+        )
+        assertTrue(result.ok)
+        assertEquals("", result.pool)
+        assertFalse(result.inPool)
+        assertEquals("", result.probed[0].pool)
     }
 
     @Test
