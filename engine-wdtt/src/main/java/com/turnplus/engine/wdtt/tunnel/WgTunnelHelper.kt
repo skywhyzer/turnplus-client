@@ -14,16 +14,15 @@ import com.wireguard.android.backend.Tunnel
 import com.wireguard.config.Config
 import com.wireguard.config.Interface
 import com.wireguard.config.Peer
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
-import java.util.concurrent.Executors
 
 /**
  * WireGuard-туннель WDTT (режим VPN поверх локальной Go-пиры).
@@ -39,6 +38,14 @@ import java.util.concurrent.Executors
 class WgTunnelHelper(
     private val appContext: Context,
     private val backend: GoBackend,
+    /**
+     * Однопоточный диспетчер JNI-вызовов libwg-go (принадлежит движку —
+     * WdttEngine.wgJniExecutor). Загрузка libwg-go.so и все
+     * wgTurnOn/wgTurnOff/wgSetConfig/wgGetConfig обязаны идти на одном и том же
+     * потоке: libwg-go и libbox — два Go c-shared рантайма в одном процессе, и
+     * их вызовы не должны пересекаться в пулах Dispatchers.IO/Default.
+     */
+    private val wgDispatcher: CoroutineDispatcher,
 ) {
     /** Сетевой лог оркестратора (аналог TunnelManager.addNetworkLog из qWDTT). */
     @Volatile
@@ -50,11 +57,6 @@ class WgTunnelHelper(
     private companion object {
         const val EMPTY_WHITELIST_MESSAGE = "В режиме БС выберите хотя бы одно приложение"
         val wgMutex = Mutex()
-        // Выделенный поток только для libwg-go.so: не пересекается в Dispatchers.IO
-        // с потоками, вызывающими libbox (libgojni.so), что исключает конфликт Go TLS.
-        val wgDispatcher = Executors.newSingleThreadExecutor { runnable ->
-            Thread(runnable, "wg-backend").apply { isDaemon = true }
-        }.asCoroutineDispatcher()
         var sharedTunnel: WgTunnel? = null
         var disabledByEmptyWhitelist = false
     }

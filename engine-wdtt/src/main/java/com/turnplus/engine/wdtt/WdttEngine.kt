@@ -24,11 +24,14 @@ import com.turnplus.engine.wdtt.tunnel.TunFdBridge
 import com.turnplus.engine.wdtt.tunnel.WgTunnelHelper
 import com.wireguard.android.backend.GoBackend
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -48,7 +51,11 @@ import java.net.DatagramSocket
 import java.net.InetSocketAddress
 import java.util.Calendar
 import java.util.Locale
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.min
 import kotlin.math.pow
 
@@ -137,6 +144,8 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
         private const val CONNECT_STOP_GRACE_MS = 2_500L
         private const val LOG_REPLAY = 64
         private const val PING_TIMEOUT_MS = 90_000L
+        /** Имя потока единственного JNI-исполнителя libwg-go (видно в tombstone/ANR). */
+        private const val WG_JNI_THREAD_NAME = "wdtt-wg-jni"
         private const val VK_ACCOUNT_UNSUPPORTED =
             "Режим аккаунта VK пока не поддерживается — используйте анонимный режим (хеш звонка)"
 
@@ -153,6 +162,19 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
     private val startMutex = Mutex()
     private val stopMutex = Mutex()
     private val reconnectMutex = Mutex()
+
+    /**
+     * Единственный поток, на котором движок входит в JNI-библиотеку libwg-go
+     * (GoBackend: wgTurnOn/wgTurnOff/wgSetConfig/wgGetConfig, а также загрузка
+     * libwg-go.so при инициализации класса GoBackend). libwg-go и libbox — два
+     * Go c-shared рантайма в одном процессе; их вызовы не должны идти из разных
+     * потоков Dispatchers.IO/Default (класс диагностированных SIGSEGV).
+     * Потоки daemon: исполнитель живёт столько же, сколько процесс-синглтон движка.
+     */
+    private val wgJniExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, WG_JNI_THREAD_NAME).apply { isDaemon = true }
+    }
+    private val wgJniDispatcher: CoroutineDispatcher = wgJniExecutor.asCoroutineDispatcher()
 
     /** Строки в stdin Go-процесса пишутся из разных потоков — не даём им перемешаться. */
     private val goStdinLock = Any()
@@ -210,6 +232,20 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
 
     @Volatile
     private var stopping = false
+
+    /**
+     * Поколение сессии: stop() инкрементирует его, а отложенные start-корутины
+     * (процесс, WireGuard, raw TUN) сверяют своё поколение перед входом в JNI.
+     * Так stop() во время подключения/переподключения не оставляет поднятым
+     * Go-рантайм, который стартовал уже после teardown.
+     */
+    private val stopEpoch = AtomicInteger(0)
+
+    /** JNI-стоп libwg-go уже выполнен для текущей сессии (ровно один раз). */
+    private val stopDone = AtomicBoolean(true)
+
+    /** Отложенный старт транспорта (WireGuard/RAW) из парсера stdout — гасится в stop(). */
+    private var transportStartJob: Job? = null
 
     /** Плановый рестарт транспорта (смена сети): log reader не должен сбрасывать running. */
     @Volatile
@@ -285,14 +321,26 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
      * WdttApplication.getBackend; здесь ленивый синглтон внутри движка.
      * ВАЖНО: app-манифест обязан объявлять
      * com.wireguard.android.backend.GoBackend$VpnService.
+     *
+     * Инициализация класса GoBackend вызывает SharedLibraryLoader.loadSharedLibrary("wg-go"),
+     * то есть грузит libwg-go.so и стартует Go-рантайм на вызывающем потоке, поэтому первое
+     * обращение идёт только через [wgHelperOnJniThread] — на выделенном потоке движка.
      */
     private val wgBackend: GoBackend by lazy { GoBackend(appContext) }
 
     private val wgHelper: WgTunnelHelper by lazy {
-        WgTunnelHelper(appContext, wgBackend).also { helper ->
+        WgTunnelHelper(appContext, wgBackend, wgJniDispatcher).also { helper ->
             helper.logSink = { addNetworkLog(it) }
         }
     }
+
+    /**
+     * Первый вход в libwg-go (загрузка .so) и точка вызова её lifecycle-операций:
+     * создание [wgHelper]/[wgBackend] принудительно выполняется на [wgJniDispatcher],
+     * а сами операции хелпер диспатчит на тот же однопоточный исполнитель.
+     */
+    private suspend fun wgHelperOnJniThread(): WgTunnelHelper =
+        withContext(wgJniDispatcher) { wgHelper }
 
     /** Пакеты, всегда исключаемые из VPN: само приложение + VK-транспорт (как хардкод qWDTT). */
     private val transportPackages: Set<String> =
@@ -340,6 +388,9 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
 
     private suspend fun startWdttLocked(rawParams: WdttParams): Result<Unit> {
         val params = rawParams.copy(deviceId = resolveDeviceId(rawParams.deviceId))
+        // Поколение на входе: stop() во время подключения должен прервать запуск,
+        // а не дать Go-процессу/транспорту подняться после teardown.
+        val sessionEpoch = stopEpoch.get()
 
         // --- Сброс счётчиков/фаз (как не-switching-ветка start() qWDTT) ---
         floodCount = 0
@@ -356,6 +407,7 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
         lastFatalDiagTitle = null
         currentParams = params
         stopping = false
+        stopDone.set(false)
         pausedByUser = false
         connectingStartedAtMs = System.currentTimeMillis()
         running = false
@@ -497,6 +549,11 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
 
             if (!coroutineContext.isActive) {
                 return failStart("Подключение прервано")
+            }
+            // stop() мог пройти, пока шли DNS-проверки: не поднимаем Go-процесс после teardown.
+            if (stopEpoch.get() != sessionEpoch) {
+                emitLog("start_cancelled", "Подключение отменено", 50)
+                return failStart("Подключение отменено")
             }
 
             // --- Запуск Go-процесса (дословно, строки 662-683) ---
@@ -1103,8 +1160,11 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
             emitLog("rawtun_conf_error", "[RAW] Некорректный конфиг от сервера", 99, isError = true)
             return
         }
-        scope.launch {
+        val sessionEpoch = stopEpoch.get()
+        transportStartJob = scope.launch {
             try {
+                // stop() уже прошёл — отложенный старт не должен поднимать TUN после teardown.
+                if (!running || stopEpoch.get() != sessionEpoch) return@launch
                 RawTunEngine.start(
                     appContext,
                     ip,
@@ -1115,8 +1175,21 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
                     params.goDns,
                     transportPackages,
                 )
+                // stop() успел во время подъёма TUN — гасим, иначе raw-VPN останется
+                // поднятым после teardown и следующий start погонится с ним.
+                // NonCancellable: stop() уже отменил transportStartJob, и обычный
+                // suspend-вызов здесь не выполнился бы из-за отмены.
+                if (stopEpoch.get() != sessionEpoch) {
+                    withContext(NonCancellable) {
+                        runCatching { RawTunEngine.stop(appContext) }
+                    }
+                    return@launch
+                }
                 markConnected("RAW $ip")
                 emitLog("rawtun_up", "[RAW] TUN поднят (ip=$ip, mtu=$mtu)", 10, level = EngineLogLevel.SUCCESS)
+            } catch (e: CancellationException) {
+                // Отмена transportStartJob из stop(): не превращаем её в Failed-состояние.
+                throw e
             } catch (e: Exception) {
                 val msg = "Ошибка запуска raw-VPN: ${e.readableMessage()}"
                 emitLog("rawtun_start_error", msg, 99, isError = true)
@@ -1140,17 +1213,33 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
         }
         // keepWireGuardOnNextConfig/preservedWireGuardConfig не переносим:
         // упрощение switching — WG поднимается заново из нового конфига.
-        scope.launch {
+        val sessionEpoch = stopEpoch.get()
+        transportStartJob = scope.launch {
             try {
-                wgHelper.startTunnel(
+                // stop() уже прошёл — отложенный старт не должен входить в JNI libwg-go.
+                if (!running || stopEpoch.get() != sessionEpoch) return@launch
+                wgHelperOnJniThread().startTunnel(
                     configStr,
                     tunParams,
                     transportPackages,
                     params.goDns,
                     onRoutesChanged = { reloadWireGuardRoutes() },
                 )
+                // stop() успел, пока WG поднимался: финальное состояние обязано быть DOWN,
+                // иначе libwg-go остаётся поднятым после teardown. NonCancellable — потому
+                // что stop() уже отменил transportStartJob и обычный suspend-вызов здесь
+                // прервался бы отменой, оставив WG поднятым.
+                if (stopEpoch.get() != sessionEpoch) {
+                    withContext(NonCancellable) {
+                        runCatching { wgHelperOnJniThread().stopTunnel() }
+                    }
+                    return@launch
+                }
                 markConnected("WireGuard")
                 emitLog("wg_up", "[VPN] WireGuard туннель поднят ✓", 10, level = EngineLogLevel.SUCCESS)
+            } catch (e: CancellationException) {
+                // Отмена transportStartJob из stop(): не превращаем её в Failed-состояние.
+                throw e
             } catch (e: Exception) {
                 val msg = "Ошибка запуска VPN: ${e.readableMessage()}"
                 emitLog("vpn_start_error", msg, 99, isError = true)
@@ -1163,7 +1252,7 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
     private suspend fun reloadWireGuardRoutes() {
         val config = lastWgConfig ?: return
         val params = currentParams ?: return
-        wgHelper.reloadTunnel(
+        wgHelperOnJniThread().reloadTunnel(
             config,
             tunParams,
             transportPackages,
@@ -1600,8 +1689,17 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
      */
     private fun reconnectInternal(reason: String, force: Boolean, preserveTransport: Boolean) {
         val params = currentParams ?: return
+        val sessionEpoch = stopEpoch.get()
         scope.launch {
             reconnectMutex.withLock {
+                // Пока ждали mutex, сессию могли остановить (кнопка «Назад»/STOP):
+                // переподключение после teardown не должно поднимать Go-рантайм.
+                // Сверяем только поколение: running=false бывает и штатно (watchdog
+                // переподключает уже умерший процесс), это не признак остановки.
+                if (stopEpoch.get() != sessionEpoch) {
+                    emitLog("reconnect_skip", "Переподключение отменено: сессия остановлена", 50)
+                    return@withLock
+                }
                 val now = System.currentTimeMillis()
                 if (!force && now - lastReconnectAtMs < MIN_RECONNECT_INTERVAL_MS) {
                     emitLog("reconnect_skip", "Переподключение уже выполняется…", 50)
@@ -1622,7 +1720,7 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
                             }
                         } else if (params.connectionMode == WdttConnectionMode.VPN) {
                             // Упрощение: WG не сохраняем — старт поднимет из нового конфига.
-                            wgHelper.stopTunnel()
+                            wgHelperOnJniThread().stopTunnel()
                         }
                     }
                     activeWorkersValue = 0
@@ -1659,7 +1757,7 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
         transportRestartInProgress = false
         emitLog("reconnect_fail", "❌ Переподключение не удалось: $reason", 99, isError = true)
         scope.launch {
-            runCatching { wgHelper.stopTunnel() }
+            runCatching { wgHelperOnJniThread().stopTunnel() }
             internalStop(failure = EngineState.Failed("Переподключение не удалось: $reason"))
         }
     }
@@ -1703,7 +1801,7 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
     private suspend fun awaitWireGuardReady(timeoutMs: Long = 20_000L) {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
-            when (wgHelper.watchdogState()) {
+            when (wgHelperOnJniThread().watchdogState()) {
                 WgTunnelHelper.WatchdogState.UP,
                 WgTunnelHelper.WatchdogState.DISABLED_BY_EMPTY_WHITELIST -> return
                 else -> Unit
@@ -1737,46 +1835,64 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
      * Полный teardown: процесс (STOP → SIGTERM → SIGKILL), raw TUN, WireGuard.
      * [failure] != null — оставить причину в состоянии (Failed), иначе Stopped
      * (но уже Failed-состояние не затираем).
+     *
+     * NonCancellable: остановку вызывают пути сворачивания/навигации «Назад»
+     * (TunnelService.onDestroy → withTimeout(STOP_TIMEOUT_MS) { disconnect() },
+     * отзыв VPN системой, circuit-breaker). Отмена корутины не должна пропускать
+     * JNI-стоп Go-библиотек: иначе libwg-go/libbox остаются поднятыми, и
+     * следующий start гоняется с их рантаймом — класс диагностированных SIGSEGV.
      */
-    private suspend fun internalStop(failure: EngineState.Failed?): Result<Unit> = stopMutex.withLock {
-        val hasProcess = process != null
-        if (!running && currentParams == null && !hasProcess && failure == null) {
+    private suspend fun internalStop(failure: EngineState.Failed?): Result<Unit> = withContext(NonCancellable) {
+        stopMutex.withLock {
+            val hasProcess = process != null
+            if (!running && currentParams == null && !hasProcess && failure == null) {
+                return@withLock Result.success(Unit)
+            }
+            // Отложенные старты транспорта (WireGuard/RAW) не должны дойти до JNI
+            // после teardown: новое поколение сессии + отмена их job'ов.
+            stopEpoch.incrementAndGet()
+            transportStartJob?.cancel()
+            transportStartJob = null
+            stopping = true
+            pendingManualDiag = false
+            captchaPending = false
+            watchdogJob?.cancel()
+            watchdogJob = null
+            readerJob?.cancel()
+            readerJob = null
+            val hadSession = running || currentParams != null
+            running = false
+            activeWorkersValue = 0
+
+            _state.value = when {
+                failure != null -> failure
+                _state.value is EngineState.Failed -> _state.value
+                else -> EngineState.Stopped
+            }
+
+            val paramsSnapshot = currentParams
+            currentParams = null
+            lastWgConfig = null
+
+            withContext(Dispatchers.IO) {
+                runCatching { stopGoProcessGracefully() }
+                if (paramsSnapshot?.connectionMode == WdttConnectionMode.RAW_TUNNEL) {
+                    runCatching { RawTunEngine.stop(appContext) }
+                }
+                // JNI-стоп libwg-go — ровно один раз на сессию и только на выделенном
+                // потоке: повторные stop() (STOP-интент, onDestroy-cleanup, отзыв VPN)
+                // не дублируют вход в Go-рантайм.
+                if (stopDone.compareAndSet(false, true)) {
+                    runCatching { wgHelperOnJniThread().stopTunnel() }
+                }
+            }
+            stopping = false
+            if (hadSession) {
+                emitLog("stopped", "Туннель остановлен", 50)
+            }
+            Log.i(TAG, "internalStop: сессия остановлена (hadSession=$hadSession)")
             return@withLock Result.success(Unit)
         }
-        stopping = true
-        pendingManualDiag = false
-        captchaPending = false
-        watchdogJob?.cancel()
-        watchdogJob = null
-        readerJob?.cancel()
-        readerJob = null
-        val hadSession = running || currentParams != null
-        running = false
-        activeWorkersValue = 0
-
-        _state.value = when {
-            failure != null -> failure
-            _state.value is EngineState.Failed -> _state.value
-            else -> EngineState.Stopped
-        }
-
-        val paramsSnapshot = currentParams
-        currentParams = null
-        lastWgConfig = null
-
-        withContext(Dispatchers.IO) {
-            runCatching { stopGoProcessGracefully() }
-            if (paramsSnapshot?.connectionMode == WdttConnectionMode.RAW_TUNNEL) {
-                runCatching { RawTunEngine.stop(appContext) }
-            }
-            runCatching { wgHelper.stopTunnel() }
-        }
-        stopping = false
-        if (hadSession) {
-            emitLog("stopped", "Туннель остановлен", 50)
-        }
-        Log.i(TAG, "internalStop: сессия остановлена (hadSession=$hadSession)")
-        return@withLock Result.success(Unit)
     }
 
     // ==================== Управление процессом ====================

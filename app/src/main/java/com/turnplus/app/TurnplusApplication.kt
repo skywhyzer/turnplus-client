@@ -34,9 +34,6 @@ class TurnplusApplication : Application() {
         private set
 
     override fun onCreate() {
-        // Отключаем асинхронную преемпцию по SIGURG в Go-рантаймах (libbox + libwg-go),
-        // чтобы два Go c-shared рантайма в одном процессе не мешали друг другу сигналами.
-        runCatching { android.system.Os.setenv("GODEBUG", "asyncpreemptoff=1", false) }
         super.onCreate()
         settings = AppSettings(this)
         registry = ServerRegistry(this)
@@ -93,6 +90,27 @@ class TurnplusApplication : Application() {
     }
 
     companion object {
+        /**
+         * GODEBUG выставляется на самой ранней стадии жизни класса Application —
+         * в инициализаторе companion object. Он исполняется при инициализации класса
+         * (то есть до конструктора Application, до onCreate(), до создания
+         * ContentProvider'ов и до первой загрузки .so движков), поэтому Go-рантаймы
+         * libbox и libwg-go читают asyncpreemptoff=1 при своём старте: Go разбирает
+         * GODEBUG в момент инициализации рантайма (System.loadLibrary / JNI_OnLoad).
+         *
+         * Зачем: диагностированы SIGSEGV в Go-коде при двух c-shared Go-рантаймах в
+         * одном процессе — null-deref в libwg-go.so на потоке Dispatchers.Default
+         * (в tombstone поток «DefaultDispatch» = обрезанное «DefaultDispatcher-worker-N»)
+         * и смерть процесса signal 11 через ~3.7 с после сворачивания приложения кнопкой
+         * «Назад», когда teardown и старт успевают пойти параллельно. Асинхронная
+         * преемпция по SIGURG одного рантайма не должна прилетать в чужой рантайм
+         * до/во время загрузки .so — установка в onCreate() опаздывала, потому что
+         * ContentProvider'ы инициализируются раньше Application.onCreate().
+         */
+        init {
+            runCatching { android.system.Os.setenv("GODEBUG", "asyncpreemptoff=1", false) }
+        }
+
         fun from(context: Context): TurnplusApplication =
             context.applicationContext as TurnplusApplication
     }

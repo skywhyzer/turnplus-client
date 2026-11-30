@@ -15,9 +15,12 @@ import com.turnplus.core.engine.VpnEngine
 import com.turnplus.core.model.ProxySpec
 import com.turnplus.core.tun.TunParams
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -53,6 +56,12 @@ import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.nio.charset.StandardCharsets
 import java.util.Locale
+import java.util.concurrent.Callable
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import javax.net.ssl.SSLException
 
 /**
@@ -78,6 +87,12 @@ class UniversalEngine private constructor(private val appContext: Context) : Vpn
         private const val STATUS_INTERVAL_NS = 1_000_000_000L
         private const val BYTES_PER_MB = 1024.0 * 1024.0
 
+        /** Имя потока единственного JNI-исполнителя libbox/libgojni (видно в tombstone/ANR). */
+        private const val JNI_THREAD_NAME = "universal-jni"
+
+        /** Предел ожидания не-suspend JNI-вызовов (coreVersion/validateConfig) из app-слоя. */
+        private const val JNI_BLOCKING_TIMEOUT_MS = 10_000L
+
         @Volatile
         private var instance: UniversalEngine? = null
 
@@ -93,6 +108,19 @@ class UniversalEngine private constructor(private val appContext: Context) : Vpn
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val lifecycleMutex = Mutex()
+
+    /**
+     * Единственный поток JNI-вызовов libbox/libgojni: Libbox.setup/checkConfig/
+     * version/formatBitrate, CommandServer (start/startOrReloadService/closeService/
+     * close), CommandClient.disconnect. Раньше они шли из разных потоков
+     * Dispatchers.IO/Default/UI — в одном процессе с libwg-go это среда для гонок
+     * Go-рантаймов (класс диагностированных SIGSEGV). Потоки daemon: исполнитель
+     * живёт столько же, сколько процесс-синглтон движка.
+     */
+    private val jniExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, JNI_THREAD_NAME).apply { isDaemon = true }
+    }
+    private val jniDispatcher: CoroutineDispatcher = jniExecutor.asCoroutineDispatcher()
 
     private val _state = MutableStateFlow<EngineState>(EngineState.Idle)
     override val state: StateFlow<EngineState> = _state
@@ -132,29 +160,52 @@ class UniversalEngine private constructor(private val appContext: Context) : Vpn
 
     /** Версия встроенного ядра sing-box (libbox). */
     fun coreVersion(): String = runCatching {
-        val ver = Libbox.version().trim()
-        val goVer = runCatching { Libbox.goVersion().trim() }.getOrDefault("")
-        when {
-            ver.isNotBlank() && !ver.equals("unknown", ignoreCase = true) ->
-                if (goVer.isNotBlank()) "$ver ($goVer)" else ver
-            goVer.isNotBlank() -> "libbox ($goVer)"
-            else -> "libbox (встроенное)"
+        onJniBlocking {
+            val ver = Libbox.version().trim()
+            val goVer = runCatching { Libbox.goVersion().trim() }.getOrDefault("")
+            when {
+                ver.isNotBlank() && !ver.equals("unknown", ignoreCase = true) ->
+                    if (goVer.isNotBlank()) "$ver ($goVer)" else ver
+                goVer.isNotBlank() -> "libbox ($goVer)"
+                else -> "libbox (встроенное)"
+            }
         }
     }.getOrDefault("libbox (встроенное)")
 
     /** Проверяет корректность сгенерированной конфигурации sing-box / Xray без запуска VPN. */
     fun validateConfig(spec: ProxySpec, tun: TunParams = TunParams()): Result<String> = runCatching {
-        ensureLibboxSetup()
-        val level = SingBoxConfigBuilder.normalizeLogLevel(logLevel)
-        if (XrayConfigBuilder.requiresXray(spec)) {
-            val xrayJson = XrayConfigBuilder.buildConfig(spec, 10808, tun.dnsServers, level)
-            val bridgeJson = SingBoxConfigBuilder.buildSocksBridgeTunnelConfig(10808, tun, level)
-            Libbox.checkConfig(bridgeJson)
-            "Конфиг sing-box + Xray XHTTP валиден (${xrayJson.length + bridgeJson.length} Б)"
-        } else {
-            val configJson = SingBoxConfigBuilder.buildTunnelConfig(spec, tun, level)
-            Libbox.checkConfig(configJson)
-            "Конфиг sing-box валиден (${configJson.length} Б)"
+        onJniBlocking {
+            ensureLibboxSetup()
+            val level = SingBoxConfigBuilder.normalizeLogLevel(logLevel)
+            if (XrayConfigBuilder.requiresXray(spec)) {
+                val xrayJson = XrayConfigBuilder.buildConfig(spec, 10808, tun.dnsServers, level)
+                val bridgeJson = SingBoxConfigBuilder.buildSocksBridgeTunnelConfig(10808, tun, level)
+                Libbox.checkConfig(bridgeJson)
+                "Конфиг sing-box + Xray XHTTP валиден (${xrayJson.length + bridgeJson.length} Б)"
+            } else {
+                val configJson = SingBoxConfigBuilder.buildTunnelConfig(spec, tun, level)
+                Libbox.checkConfig(configJson)
+                "Конфиг sing-box валиден (${configJson.length} Б)"
+            }
+        }
+    }
+
+    /**
+     * JNI-вызовы libbox из не-suspend API (coreVersion/validateConfig зовёт app-слой,
+     * в том числе с UI-потока): submit на однопоточный исполнитель + ограниченное
+     * ожидание. Если вызывающий уже на JNI-потоке (вложенный вызов) — выполняем
+     * inline, чтобы не заблокироваться на самом себе.
+     */
+    private fun <T> onJniBlocking(block: () -> T): T {
+        if (Thread.currentThread().name == JNI_THREAD_NAME) return block()
+        val future = jniExecutor.submit(Callable { block() })
+        return try {
+            future.get(JNI_BLOCKING_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        } catch (e: TimeoutException) {
+            future.cancel(true)
+            throw IllegalStateException("JNI-поток libbox занят дольше $JNI_BLOCKING_TIMEOUT_MS мс", e)
+        } catch (e: ExecutionException) {
+            throw e.cause ?: e
         }
     }
 
@@ -169,7 +220,9 @@ class UniversalEngine private constructor(private val appContext: Context) : Vpn
             )
 
         if (running || commandServer != null || xrayProcess != null) {
-            stopInternal(emitStopped = false)
+            // Teardown предыдущего запуска — тоже JNI (CommandClient/CommandServer),
+            // поэтому на выделенном потоке, а не на потоке вызывающего.
+            withContext(jniDispatcher) { stopInternal(emitStopped = false) }
         }
 
         if (VpnService.prepare(appContext) != null) {
@@ -181,7 +234,11 @@ class UniversalEngine private constructor(private val appContext: Context) : Vpn
         _state.value = EngineState.Connecting("Подготовка конфигурации…")
         _stats.value = null
 
-        return@withLock withContext(Dispatchers.IO) {
+        // Весь lifecycle-блок идёт на выделенном однопоточном JNI-исполнителе:
+        // Libbox.setup/checkConfig, CommandServer и CommandClient — JNI-вызовы
+        // libbox/libgojni, они не должны идти из пула Dispatchers.IO (в одном
+        // процессе живёт второй Go-рантайм libwg-go).
+        return@withLock withContext(jniDispatcher) {
             try {
                 ensureLibboxSetup()
                 val effectiveLogLevel = SingBoxConfigBuilder.normalizeLogLevel(logLevel)
@@ -267,14 +324,18 @@ class UniversalEngine private constructor(private val appContext: Context) : Vpn
     }
 
     override suspend fun stop(): Result<Unit> = lifecycleMutex.withLock {
-        withContext(Dispatchers.IO) {
+        // NonCancellable: teardown по «Назад»/onDestroy идёт под
+        // withTimeout(STOP_TIMEOUT_MS) в TunnelService — отмена корутины не должна
+        // пропустить JNI-стоп libbox (иначе Go-рантайм остаётся поднятым и
+        // следующий start гоняется с ним — класс диагностированных SIGSEGV).
+        withContext(NonCancellable + jniDispatcher) {
             stopInternal(emitStopped = true)
         }
     }
 
     private suspend fun onVpnRevoked() {
         lifecycleMutex.withLock {
-            withContext(Dispatchers.IO) {
+            withContext(NonCancellable + jniDispatcher) {
                 emitLog("universal-revoked", "VPN-разрешение отозвано системой", weight = 80, isError = true)
                 stopInternal(emitStopped = true)
             }
@@ -342,10 +403,12 @@ class UniversalEngine private constructor(private val appContext: Context) : Vpn
                         ((System.nanoTime() - startedAt) / 1_000_000L).coerceAtLeast(1L)
                     }
                 } else {
-                    ensureLibboxSetup()
+                    // JNI libbox (setup/checkConfig/CommandServer) — на выделенном потоке;
+                    // блокирующая SOCKS-проба ниже остаётся на IO, чтобы не занимать его.
+                    withContext(jniDispatcher) { ensureLibboxSetup() }
                     val socksPort = findFreePort()
                     val probeJson = SingBoxConfigBuilder.buildProbeConfig(spec, socksPort)
-                    Libbox.checkConfig(probeJson)
+                    withContext(jniDispatcher) { Libbox.checkConfig(probeJson) }
 
                     UniversalNetworkMonitor.acquire(appContext)
                     acquiredMonitor = true
@@ -360,12 +423,14 @@ class UniversalEngine private constructor(private val appContext: Context) : Vpn
                         override fun writeDebugMessage(message: String?) = Unit
                     }
 
-                    val server = CommandServer(noopHandler, BasePlatformInterface(appContext))
+                    val server = withContext(jniDispatcher) {
+                        CommandServer(noopHandler, BasePlatformInterface(appContext))
+                    }
                     ephemeralServer = server
                     // Намеренно НЕ вызываем server.start(): без gRPC-сокета не будет
                     // конфликта с command.sock уже работающего VPN-туннеля.
                     withTimeoutOrNull(TEST_TOTAL_TIMEOUT_MS) {
-                        server.startOrReloadService(probeJson, OverrideOptions())
+                        withContext(jniDispatcher) { server.startOrReloadService(probeJson, OverrideOptions()) }
                         val startedAt = System.nanoTime()
                         probeViaSocks5(socksPort)
                         ((System.nanoTime() - startedAt) / 1_000_000L).coerceAtLeast(1L)
@@ -408,8 +473,10 @@ class UniversalEngine private constructor(private val appContext: Context) : Vpn
                 LatencyResult(outcome, null, msg)
             } finally {
                 runCatching { ephemeralXray?.stop() }
-                runCatching { ephemeralServer?.closeService() }
-                runCatching { ephemeralServer?.close() }
+                withContext(NonCancellable + jniDispatcher) {
+                    runCatching { ephemeralServer?.closeService() }
+                    runCatching { ephemeralServer?.close() }
+                }
                 if (acquiredMonitor) {
                     UniversalNetworkMonitor.release()
                 }
@@ -523,6 +590,9 @@ class UniversalEngine private constructor(private val appContext: Context) : Vpn
         }
         val client = CommandClient(handler, options)
         commandClient = client
+        // connect() — блокирующий JNI-цикл libbox (работает до disconnect()): его нельзя
+        // держать на однопоточном JNI-исполнителе, иначе stop() не сможет вызвать
+        // disconnect(). Поэтому цикл живёт на IO, а disconnect() идёт на JNI-потоке.
         scope.launch {
             runCatching { client.connect() }
         }
