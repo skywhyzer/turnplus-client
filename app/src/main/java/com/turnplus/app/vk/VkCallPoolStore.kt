@@ -71,7 +71,7 @@ class VkCallPoolStore(context: Context) {
         dataStore.edit { prefs ->
             prefs[ACCOUNT_CONNECTED] = true
             prefs[ACCOUNT_USER_ID] = userId.trim()
-            prefs[ACCOUNT_DISPLAY_NAME] = displayName.trim().ifBlank { "Аккаунт VK" }
+            prefs[ACCOUNT_DISPLAY_NAME] = displayName.trim().ifBlank { "Аккаунт" }
             prefs[ACCOUNT_UPDATED_AT] = System.currentTimeMillis()
             prefs[ENCRYPTED_ACCESS_TOKEN] = encrypted
         }
@@ -136,7 +136,8 @@ class VkCallPoolStore(context: Context) {
                     id = UUID.randomUUID().toString(),
                     label = "Звонок #$nextNum",
                     hash = h,
-                    joinUrl = "https://vk.com/call/join/$h",
+                    // ОК-ссылка хранится целиком — она же и есть ссылка для копирования.
+                    joinUrl = if (h.startsWith("http")) h else "https://vk.com/call/join/$h",
                     source = source,
                     status = VkCallStatus.UNKNOWN,
                 )
@@ -284,7 +285,11 @@ class VkCallPoolStore(context: Context) {
                         id = obj.optString("id").ifBlank { UUID.randomUUID().toString() },
                         label = obj.optString("label").ifBlank { "Звонок #${i + 1}" },
                         hash = hash,
-                        joinUrl = obj.optString("join_url").ifBlank { "https://vk.com/call/join/$hash" },
+                        joinUrl = if (hash.startsWith("http")) {
+                            hash
+                        } else {
+                            obj.optString("join_url").ifBlank { "https://vk.com/call/join/$hash" }
+                        },
                         source = source,
                         status = status,
                         connectLatencyMs = if (obj.has("latency_ms")) obj.optLong("latency_ms") else null,

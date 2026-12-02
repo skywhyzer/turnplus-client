@@ -115,7 +115,7 @@ fun DiagnosticReportDialog(
                         )
                         Spacer(Modifier.width(8.dp))
                         Text(
-                            text = "Пароли, токены, ключи, VK-хеши и секреты подписок автоматически очищены.",
+                            text = "Пароли, токены, ключи, ссылки на звонки и секреты подписок автоматически очищены.",
                             style = MaterialTheme.typography.bodySmall,
                             color = TurnplusColors.terminalGreen,
                         )

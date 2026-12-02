@@ -3,6 +3,7 @@
 // символам, тестируется на JVM). Секреты в тексты исключений не попадают.
 package com.turnplus.app.subscription
 
+import com.turnplus.app.vk.VkCallPoolLogic
 import com.turnplus.core.model.ProxyProtocol
 import com.turnplus.core.model.ProxySpec
 import com.turnplus.core.model.ServerEntry
@@ -24,11 +25,14 @@ private const val DEFAULT_WDTT_LISTEN_PORT = 9000
 /** Воркеров на хеш по умолчанию (лимит протокола: 1..27). */
 private const val DEFAULT_WDTT_WORKERS = 9
 
-/** Максимум VK-хешей на один сервер. */
+/** Максимум приглашений (VK-хешей / ОК-ссылок) на один сервер. */
 private const val MAX_VK_HASHES = 6
 
 /** Маркер VK-ссылки: всё до «/call/join/» срезается при нормализации хеша. */
 private const val VK_CALL_JOIN_MARKER = "/call/join/"
+
+/** Маркер ОК-ссылки: такое приглашение передаётся в Go целиком, без срезания префикса. */
+private const val OK_CALL_JOIN_MARKER = "ok.ru/joincall/"
 
 /** Ключи vless-параметров, попадающих в extras (uuid уходит в secret отдельно). */
 private val VLESS_EXTRA_KEYS = listOf(
@@ -297,7 +301,7 @@ fun parseHysteria2Uri(uri: String): ProxySpec {
 /**
  * Разбор ссылки qwdtt://config?name=..&peer=..&hashes=..&workers=..&port=..&pass=..
  * (&dk=..&raw=..&direct=..; алиасы: dtls_port/server_port — DTLS-порт для peer,
- * password — алиас pass) и legacy-ссылки wdtt://ip:dtls:wg:local:pass:hash
+ * password — алиас pass, vkHashes — алиас hashes) и legacy-ссылки wdtt://ip:dtls:wg:local:pass:hash
  * (6 полей через ':', хеш — всё после 5-го ':').
  * peer без порта дополняется «:56000».
  */
@@ -344,7 +348,9 @@ private fun parseQwdttConfigUri(raw: String): WdttServer {
         name = parts.query["name"].orEmpty().trim()
             .ifEmpty { "WDTT ${peerRaw.substringBefore(':')}" },
         peer = ensurePeerPort(peerRaw, dtlsPort),
-        vkHashes = normalizeVkHashes(parts.query["hashes"].orEmpty()),
+        vkHashes = normalizeVkHashes(
+            parts.query["hashes"].orEmpty().ifEmpty { parts.query["vkHashes"].orEmpty() },
+        ),
         workersPerHash = queryWorkers(parts.query["workers"]),
         listenPort = queryPort(parts.query, "port", DEFAULT_WDTT_LISTEN_PORT),
         password = password,
@@ -409,17 +415,24 @@ private fun queryPort(query: Map<String, String>, key: String, default: Int): In
 }
 
 /**
- * Нормализация VK-хешей: каждый хеш может быть полной ссылкой вида
- * https://vk.com/call/join/<hash>?...#... — срезаем префикс до «/call/join/»,
- * query/fragment и хвостовые «/». Разделители входа: запятая, точка с запятой,
- * пробельные символы. Итог: максимум 6 хешей, склеенных запятой
- * (формат поля vkHashes из WdttParams).
+ * Нормализация приглашений в VK-звонки: каждый элемент может быть полной ссылкой
+ * VK (https://vk.com/call/join/<hash>?...#...) — срезаем префикс до «/call/join/»,
+ * query/fragment и хвостовые «/»; либо ОК-ссылкой (https://ok.ru/joincall/<token>) —
+ * она канонизируется и сохраняется ЦЕЛИКОМ (в Go уходит как есть, см.
+ * [VkCallPoolLogic.normalizeInviteHash]). Разделители входа:
+ * запятая, точка с запятой, пробельные символы. Итог: максимум 6 приглашений,
+ * склеенных запятой (формат поля vkHashes из WdttParams).
  */
 fun normalizeVkHashes(input: String): String =
     input.split(',', ';', ' ', '\t', '\n', '\r')
         .mapNotNull { rawToken ->
-            var hash = rawToken.trim()
-            if (hash.isEmpty()) return@mapNotNull null
+            val token = rawToken.trim()
+            if (token.isEmpty()) return@mapNotNull null
+            // ОК-ссылку резать по VK-маркеру нельзя: канонизируем её как приглашение.
+            if (token.contains(OK_CALL_JOIN_MARKER, ignoreCase = true)) {
+                return@mapNotNull VkCallPoolLogic.normalizeInviteHash(token)
+            }
+            var hash = token
             val markerIdx = hash.indexOf(VK_CALL_JOIN_MARKER, ignoreCase = true)
             if (markerIdx >= 0) hash = hash.substring(markerIdx + VK_CALL_JOIN_MARKER.length)
             val queryIdx = hash.indexOf('?')

@@ -72,6 +72,13 @@ func isValidNormalizedVKHash(hash string) bool {
 	return true
 }
 
+// isValidInvitationInput — валидный вход для -check-hashes: либо VK-хеш в
+// нормализованном виде, либо полная ОК-ссылка (ok.ru/joincall/...), которая
+// содержит : / . и не проходит VK-валидатор.
+func isValidInvitationInput(normalized string) bool {
+	return isOKCallLink(normalized) || isValidNormalizedVKHash(normalized)
+}
+
 // probeTURNWithCreds проверяет реальное установление TURN-соединения (Allocate)
 // с полученными у VK учётными данными и сразу освобождает allocation.
 func probeTURNWithCreds(ctx context.Context, tp *TurnParams, user, pass string, turnURLs []string, idx int) error {
@@ -167,13 +174,13 @@ func runHashChecksWithOptions(ctx context.Context, rawInputs []string, tp *TurnP
 
 		fmt.Printf("HASH_CHECK_START|%d|%s\n", i+1, sanitizeHashCheckMessage(displayKey))
 
-		if !isValidNormalizedVKHash(normalized) {
+		if !isValidInvitationInput(normalized) {
 			ev := hashCheckEvent{
 				Index:   i + 1,
 				Input:   rawInput,
 				Hash:    normalized,
 				Status:  "invalid",
-				Message: "Некорректная ссылка приглашения VK",
+				Message: "Некорректная ссылка приглашения (нужна ОК-ссылка ok.ru/joincall/... или хеш)",
 			}
 			emitHashCheckResult(ev)
 			continue

@@ -232,13 +232,13 @@ func emitDiag(e diagEvent) {
 
 // Названия шагов (одни и те же в приложении и в логе).
 var diagStepTitles = map[string]string{
-	"turn":     "TURN-сервер VK",
-	"server":   "Ответ сервера через VK",
+	"turn":     "TURN-сервер",
+	"server":   "Ответ сервера через TURN",
 	"password": "Пароль и устройство",
 	"mtu":      "Крупные пакеты",
 	"ports":    "Другие порты сервера",
-	"relay":    "Выход VK в интернет",
-	"altrelay": "Другой TURN-сервер VK",
+	"relay":    "Выход в интернет",
+	"altrelay": "Другой TURN-сервер",
 	"legacy":   "Обычное подключение",
 }
 
@@ -686,7 +686,7 @@ func runDiagnostics(ctx context.Context, cfg *diagConfig, trigger string) diagVe
 		// этом цел — значит, сбой был временным или внутри рукопожатия.
 		v.Sev = "warn"
 		v.Title = "Сервер доступен, туннель не поднялся"
-		v.Text = "VK пропускает трафик, сервер отвечает, пароль действует. Скорее всего, сбой временный — переподключитесь. Если повторяется, попробуйте режим Raw."
+		v.Text = "TURN пропускает трафик, сервер отвечает, пароль действует. Скорее всего, сбой временный — переподключитесь. Если повторяется, попробуйте режим Raw."
 	}
 	if v.Facts == nil {
 		v.Facts = map[string]string{}
@@ -752,14 +752,14 @@ func (cfg *diagConfig) diagnose(ctx context.Context, rep *diagReporter) diagVerd
 	creds, err := cfg.Creds(ctx, false)
 	if err != nil {
 		if callErr, ok := asCallUnavailableError(err); ok {
-			rep.step("turn", diagFail, fmt.Sprintf("VK: ссылка на звонок недействительна (код %d)", callErr.Code))
-			return diagVerdict{Code: "vk_call_invalid", Sev: "error", Title: "Ссылка на звонок VK не работает",
-				Text:  "VK отвечает, что звонка нет или ссылка недействительна: звонок завершён или хеш устарел. Обновите VK-хеши или возьмите новую ссылку у администратора.",
+			rep.step("turn", diagFail, fmt.Sprintf("Ссылка на звонок недействительна (код %d)", callErr.Code))
+			return diagVerdict{Code: "vk_call_invalid", Sev: "error", Title: "Ссылка на звонок не работает",
+				Text:  "Сервер отвечает, что звонка нет или ссылка недействительна: звонок завершён или ссылка устарела. Обновите ссылки на звонки или возьмите новую у администратора.",
 				Facts: withFact(facts, "error", shortErr(err))}
 		}
-		rep.step("turn", diagFail, "VK не выдал доступ к TURN: "+shortErr(err))
-		return diagVerdict{Code: "vk_creds", Sev: "error", Title: "VK не выдал доступ к TURN",
-			Text:  "Не удалось получить TURN-креды по ссылке на звонок. Проверьте VK-хеши (вкладка «Хеши») или решите капчу и подключитесь снова.",
+		rep.step("turn", diagFail, "Не выдан доступ к TURN: "+shortErr(err))
+		return diagVerdict{Code: "vk_creds", Sev: "error", Title: "Не выдан доступ к TURN",
+			Text:  "Не удалось получить TURN-креды по ссылке на звонок. Проверьте ссылки на звонки (вкладка «Хеши») или решите капчу и подключитесь снова.",
 			Facts: withFact(facts, "error", shortErr(err))}
 	}
 
@@ -785,21 +785,21 @@ func (cfg *diagConfig) diagnose(ctx context.Context, rep *diagReporter) diagVerd
 		altRelay, altErr := cfg.openRelay(ctx, creds, 0, alt, keys)
 		if altErr == nil {
 			altRelay.Close()
-			rep.step("turn", diagWarn, fmt.Sprintf("%s до VK не проходит, %s работает", strings.ToUpper(transport), strings.ToUpper(alt)))
+			rep.step("turn", diagWarn, fmt.Sprintf("%s до TURN не проходит, %s работает", strings.ToUpper(transport), strings.ToUpper(alt)))
 			return diagVerdict{Code: "turn_transport", Sev: "warn",
-				Title:   fmt.Sprintf("%s до VK не проходит", strings.ToUpper(transport)),
-				Text:    fmt.Sprintf("Сеть не пропускает %s до TURN-серверов VK, а %s проходит. Переключите транспорт TURN на %s.", strings.ToUpper(transport), strings.ToUpper(alt), strings.ToUpper(alt)),
+				Title:   fmt.Sprintf("%s до TURN не проходит", strings.ToUpper(transport)),
+				Text:    fmt.Sprintf("Сеть не пропускает %s до TURN-серверов, а %s проходит. Переключите транспорт TURN на %s.", strings.ToUpper(transport), strings.ToUpper(alt), strings.ToUpper(alt)),
 				Actions: []string{"switch_" + alt},
 				Facts:   withFact(facts, "error", shortErr(firstErr))}
 		}
 		rep.step("turn", diagFail, "relay не выдан: "+shortErr(firstErr))
 		if isQuotaErr(firstErr) {
-			return diagVerdict{Code: "turn_quota", Sev: "warn", Title: "Квота TURN VK исчерпана",
-				Text:  "VK временно не выдаёт новые relay на эти креды. Уменьшите число потоков или подождите пару минут.",
+			return diagVerdict{Code: "turn_quota", Sev: "warn", Title: "Квота TURN исчерпана",
+				Text:  "Сервис временно не выдаёт новые relay на эти креды. Уменьшите число потоков или подождите пару минут.",
 				Facts: withFact(facts, "error", shortErr(firstErr))}
 		}
-		return diagVerdict{Code: "turn_unreachable", Sev: "error", Title: "TURN-серверы VK недоступны",
-			Text:  "Ни по UDP, ни по TCP не удалось получить relay VK. Проверьте интернет или смените сеть (Wi-Fi ↔ мобильная).",
+		return diagVerdict{Code: "turn_unreachable", Sev: "error", Title: "TURN-серверы недоступны",
+			Text:  "Ни по UDP, ни по TCP не удалось получить relay. Проверьте интернет или смените сеть (Wi-Fi ↔ мобильная).",
 			Facts: withFact(facts, "error", shortErr(firstErr))}
 	}
 	defer relay.Close()
@@ -899,7 +899,7 @@ func (cfg *diagConfig) diagnose(ctx context.Context, rep *diagReporter) diagVerd
 			actions = append(actions, "switch_raw")
 		}
 		return diagVerdict{Code: "path_ok", Sev: "ok", Title: "Путь до сервера в порядке",
-			Text:    "VK пропускает трафик, сервер отвечает, пароль действует, крупные пакеты проходят.",
+			Text:    "TURN пропускает трафик, сервер отвечает, пароль действует, крупные пакеты проходят.",
 			Actions: actions, Facts: facts}
 	}
 
@@ -997,7 +997,7 @@ func (cfg *diagConfig) diagnose(ctx context.Context, rep *diagReporter) diagVerd
 	rep.step("relay", diagRun, "STUN-запрос через relay к публичным серверам…")
 	stunOK, stunWho := relay.stunCheck(ctx, cfg.Peer.IP.To4() != nil)
 	if stunOK {
-		rep.step("relay", diagOK, "relay VK выпускает трафик (ответил "+stunWho+")")
+		rep.step("relay", diagOK, "relay выпускает трафик (ответил "+stunWho+")")
 	} else if stunWho != "" {
 		rep.step("relay", diagSkip, stunWho)
 	} else {
@@ -1034,7 +1034,7 @@ func (cfg *diagConfig) diagnose(ctx context.Context, rep *diagReporter) diagVerd
 				}
 				altHost, _, _ := net.SplitHostPort(altAddr)
 				badHost, _, _ := net.SplitHostPort(relay.target.Addr)
-				return diagVerdict{Code: "bad_relay", Sev: "warn", Title: "Сбоит отдельный TURN-сервер VK",
+				return diagVerdict{Code: "bad_relay", Sev: "warn", Title: "Сбоит отдельный TURN-сервер",
 					Text:    fmt.Sprintf("Через %s сервер не отвечает, а через %s отвечает. Обычно это временно: переподключитесь. Если повторяется — закрепите рабочий TURN-адрес.", badHost, altHost),
 					Actions: []string{"reconnect", "use_turn:" + altHost},
 					Facts:   withFact(facts, "good_turn", altHost)}
@@ -1046,18 +1046,18 @@ func (cfg *diagConfig) diagnose(ctx context.Context, rep *diagReporter) diagVerd
 	}
 
 	if !stunOK && stunWho == "" {
-		return diagVerdict{Code: "relay_blocked", Sev: "error", Title: "VK не выпускает трафик",
-			Text:  "Relay VK выдан, но не пропускает трафик даже к публичным серверам. Это ограничение VK или сети, а не вашего сервера. Попробуйте позже, другую сеть или TCP.",
+		return diagVerdict{Code: "relay_blocked", Sev: "error", Title: "TURN не выпускает трафик",
+			Text:  "Relay выдан, но не пропускает трафик даже к публичным серверам. Это ограничение сервиса или сети, а не вашего сервера. Попробуйте позже, другую сеть или TCP.",
 			Facts: facts, Actions: []string{"switch_" + otherTransport(relay.target.Transport)}}
 	}
 
 	if len(cfg.DiagKey) == wrapKeyLen {
 		return diagVerdict{Code: "server_unreachable", Sev: "error", Title: "Сервер не отвечает",
-			Text:  fmt.Sprintf("VK пропускает трафик, но сервер %s молчит на всех портах. Сервер выключен, порт закрыт файрволом или VK не пропускает трафик к этому IP. Пароль тут ни при чём — с ключом сервера он ответил бы и на неверный.", cfg.Peer.IP),
+			Text:  fmt.Sprintf("TURN пропускает трафик, но сервер %s молчит на всех портах. Сервер выключен, порт закрыт файрволом или TURN не пропускает трафик к этому IP. Пароль тут ни при чём — с ключом сервера он ответил бы и на неверный.", cfg.Peer.IP),
 			Facts: facts}
 	}
 	return diagVerdict{Code: "no_reply", Sev: "error", Title: "Сервер не отвечает",
-		Text:  fmt.Sprintf("VK пропускает трафик, но сервер %s не ответил. Возможные причины: неверный пароль, сервер выключен или устарел, порт закрыт, VK блокирует этот IP. Попросите у администратора новую ссылку — с ней причину можно назвать точно.", cfg.Peer.IP),
+		Text:  fmt.Sprintf("TURN пропускает трафик, но сервер %s не ответил. Возможные причины: неверный пароль, сервер выключен или устарел, порт закрыт, TURN блокирует этот IP. Попросите у администратора новую ссылку — с ней причину можно назвать точно.", cfg.Peer.IP),
 		Facts: facts}
 }
 

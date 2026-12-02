@@ -218,7 +218,7 @@ fun SettingsScreen(
 
                         ChoiceRow(
                             label = "Количество потоков (воркеров)",
-                            subtitle = "Больше потоков — выше пропускная способность. До 27 на 1 VK-хеш (36 — от 2 хешей).",
+                            subtitle = "Больше потоков — выше пропускная способность. До 27 на 1 звонок (36 — от 2 звонков).",
                             options = listOf("0" to "Авто", "9" to "9", "18" to "18", "27" to "27", "36" to "36"),
                             selected = workersOverride.toString(),
                         ) { value -> appSettings.setWdttWorkersOverride(value.toIntOrNull() ?: 0) }
@@ -229,12 +229,12 @@ fun SettingsScreen(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "Мои VK-звонки (пул)",
+                                    text = "Мои звонки (пул)",
                                     style = MaterialTheme.typography.bodyMedium,
                                     fontWeight = FontWeight.Medium,
                                 )
                                 val poolDesc = when {
-                                    vkPoolState.calls.isEmpty() -> "Пул не создан — подключите VK и создайте 5 звонков"
+                                    vkPoolState.calls.isEmpty() -> "Пул не создан — добавьте ссылки на звонки"
                                     vkPoolState.usePoolInTurnplus -> "Активен · доступно ${vkPoolState.availableCount} из ${vkPoolState.totalCount}"
                                     else -> "Создано: ${vkPoolState.totalCount} (выключен)"
                                 }
@@ -251,9 +251,9 @@ fun SettingsScreen(
                         }
 
                         SettingsTextField(
-                            label = "Общие VK-хеши (запасные)",
+                            label = "Общие ссылки на звонки (запасные)",
                             value = globalVkHashes,
-                            placeholder = "ссылка vk.com/call/join/... или хеш",
+                            placeholder = "ссылка ok.ru/joincall/... либо хеш",
                             multiline = false,
                         ) { value -> appSettings.setGlobalVkHashes(value) }
 
@@ -291,8 +291,8 @@ fun SettingsScreen(
                             DnsRow(current = goDns) { value -> appSettings.setGoDnsPreset(value) }
 
                             ChoiceRow(
-                                label = "Путь анонимного VK",
-                                options = listOf("vkcalls" to "VK Calls", "legacy" to "Legacy"),
+                                label = "Путь анонимного входа",
+                                options = listOf("vkcalls" to "Основной", "legacy" to "Резервный"),
                                 selected = vkAnonPath,
                             ) { value -> appSettings.setVkAnonPath(value) }
 
@@ -302,8 +302,8 @@ fun SettingsScreen(
 
                     SectionCard("Примечание по архитектуре WDTT") {
                         ReadOnlyRow(
-                            title = "Лимит потоков на сервер и VK-хеш",
-                            subtitle = "«Авто» берёт число потоков из профиля сервера (по умолчанию 9). На 1 VK-хеш доступно до 27 потоков, с 2+ VK-хешами — 36 и выше (до 162).",
+                            title = "Лимит потоков на сервер и звонок",
+                            subtitle = "«Авто» берёт число потоков из профиля сервера (по умолчанию 9). На 1 звонок доступно до 27 потоков, с 2+ звонками — 36 и выше (до 162).",
                         )
                     }
                 }
@@ -336,7 +336,7 @@ fun SettingsScreen(
                     SectionCard("Границы настроек") {
                         ReadOnlyRow(
                             title = "Параметры WDTT не влияют на sing-box",
-                            subtitle = "Воркеры, VK-хеши, RTP-обфускация, DTLS и TURN-транспорт относятся только к движку WDTT.",
+                            subtitle = "Воркеры, ссылки на звонки, RTP-обфускация, DTLS и TURN-транспорт относятся только к движку WDTT.",
                         )
                     }
                 }
@@ -759,7 +759,7 @@ private fun DnsRow(current: String, onSet: suspend (String) -> Unit) {
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Text("DNS для VK", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+        Text("DNS движка", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             FilterChip(
                 selected = current == "yandex",

@@ -26,11 +26,11 @@ func workerErrorHint(err error) string {
 	case strings.Contains(text, "lookup") || strings.Contains(text, "no such host"):
 		return "DNS не резолвит адрес — смените DNS в ⚙️ → Сеть"
 	case strings.Contains(text, "turn квота") || strings.Contains(text, "quota") || strings.Contains(text, "486"):
-		return "VK исчерпал TURN-слоты — уменьшите потоки или смените VK-хеш/аккаунт"
+		return "Исчерпаны TURN-слоты — уменьшите потоки или смените ссылку на звонок"
 	case strings.Contains(text, "turn allocate"):
-		return "ошибка TURN relay — VK может резать UDP; попробуйте другой хеш или режим капчи"
+		return "ошибка TURN relay — возможно, режется UDP; попробуйте другую ссылку на звонок или режим капчи"
 	case strings.Contains(text, "rate limit") || strings.Contains(text, "flood") || strings.Contains(text, "error 29"):
-		return "VK временно ограничил запросы — подождите или смените IP/хеш"
+		return "Сервис временно ограничил запросы — подождите или смените IP/ссылку на звонок"
 	case strings.Contains(text, "rtp aead") || strings.Contains(text, "auth failed") || strings.Contains(text, "tag mismatch"):
 		return "ошибка WRAP/RTP — неверный пароль или несовместимая версия сервера"
 	case strings.Contains(text, "fatal_auth") || strings.Contains(text, "неверный пароль"):

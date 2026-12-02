@@ -38,10 +38,13 @@ const (
 	vkCallsFailureNetwork vkCallsFailureKind = "network"
 	vkCallsFailureDecode  vkCallsFailureKind = "decode"
 	vkCallsFailureVKAPI   vkCallsFailureKind = "vk_api"
-	vkCallsFailureCaptcha vkCallsFailureKind = "captcha"
-	vkCallsFailureCall    vkCallsFailureKind = "call_unavailable"
-	vkCallsFailureOKCDN   vkCallsFailureKind = "okcdn_api"
-	vkCallsFailureParse   vkCallsFailureKind = "parse"
+	// vkCallsFailureVKAnonDisabled — VK закрыл анонимный вход в звонки
+	// (960/9005 «anonymous calls are disabled»), см. VKAnonymousDisabledError.
+	vkCallsFailureVKAnonDisabled vkCallsFailureKind = "vk_anon_disabled"
+	vkCallsFailureCaptcha        vkCallsFailureKind = "captcha"
+	vkCallsFailureCall           vkCallsFailureKind = "call_unavailable"
+	vkCallsFailureOKCDN          vkCallsFailureKind = "okcdn_api"
+	vkCallsFailureParse          vkCallsFailureKind = "parse"
 )
 
 type vkCallsFailure struct {
@@ -88,6 +91,9 @@ func describeVKCallsFailure(err error) string {
 func vkCallsAPIErrorKind(err error) vkCallsFailureKind {
 	if _, ok := asCallUnavailableError(err); ok {
 		return vkCallsFailureCall
+	}
+	if _, ok := asVKAnonymousDisabledError(err); ok {
+		return vkCallsFailureVKAnonDisabled
 	}
 	var captchaErr *VkCaptchaError
 	if errors.As(err, &captchaErr) {
@@ -359,6 +365,9 @@ func vkCallsAPIError(resp map[string]interface{}) error {
 	msg, _ := errObj["error_msg"].(string)
 	if code == 0 && msg == "" {
 		return nil
+	}
+	if vkErr := vkAnonymousDisabledError(resp); vkErr != nil {
+		return vkErr
 	}
 	if callErr := fatalCallError(resp); callErr != nil {
 		return callErr

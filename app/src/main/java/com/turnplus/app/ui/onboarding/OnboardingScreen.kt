@@ -86,7 +86,7 @@ private val ONBOARDING_STEPS = listOf(
     OnboardingStep(
         icon = Icons.Outlined.PhoneInTalk,
         badge = "Шаг 1 • Подключение",
-        title = "Сервер и «Мои VK-звонки»",
+        title = "Сервер и «Мои звонки»",
         subtitle = "Подключите готовый профиль или создайте собственный отказоустойчивый пул звонков.",
         bullets = listOf(
             OnboardingBullet(
@@ -94,8 +94,8 @@ private val ONBOARDING_STEPS = listOf(
                 description = "Вставьте ссылку qwdtt:// или подписку во вкладке «Меню», либо разверните свой VPS.",
             ),
             OnboardingBullet(
-                title = "2. Настройте «Мои VK-звонки»",
-                description = "Войдите в свой аккаунт VK (официальный вход без пароля), нажмите «Создать 5 звонков» и включите пул.",
+                title = "2. Настройте «Мои звонки»",
+                description = "Добавьте ссылку на звонок (ok.ru/joincall/...) в пул «Мои звонки» и включите его.",
             ),
             OnboardingBullet(
                 title = "3. Автопереключение при лимитах",

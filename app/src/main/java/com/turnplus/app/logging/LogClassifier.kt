@@ -12,8 +12,8 @@ enum class LogEngine(val label: String) {
 enum class LogCategory(val label: String) {
     CONNECTION("Подключение"),
     DNS("DNS"),
-    VK_AUTH("VK / Доступ"),
-    TURN_RELAY("VK TURN"),
+    VK_AUTH("Доступ"),
+    TURN_RELAY("TURN"),
     HANDSHAKE("Шифрование"),
     WORKERS("Воркеры"),
     ROUTING("TUN / Маршруты"),
@@ -28,8 +28,8 @@ enum class LogCategory(val label: String) {
  */
 enum class FlowDirection(val label: String) {
     CLIENT_TO_DNS("Клиент → DNS"),
-    CLIENT_TO_VK("Клиент → VK"),
-    VK_TO_CLIENT("VK → Клиент"),
+    CLIENT_TO_VK("Клиент → сервис"),
+    VK_TO_CLIENT("Сервис → Клиент"),
     CLIENT_TO_SERVER("Клиент → Сервер"),
     SERVER_TO_CLIENT("Сервер → Клиент"),
     CLIENT_TUN("Клиент (TUN)"),

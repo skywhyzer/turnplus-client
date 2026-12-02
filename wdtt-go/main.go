@@ -63,7 +63,9 @@ func classifyHashCheckError(err error) (string, string) {
 	text := strings.ToLower(err.Error())
 	switch {
 	case strings.Contains(text, "captcha_required") || strings.Contains(text, "captcha_wait_required"):
-		return "captcha", "VK просит капчу"
+		return "captcha", "Требуется капча"
+	case strings.Contains(text, "анонимный вход") || strings.Contains(text, "anonymous calls are disabled"):
+		return "dead", "Анонимный вход в звонки закрыт — нужна ОК-ссылка ok.ru/joincall/..."
 	case strings.Contains(text, "call not found") ||
 		strings.Contains(text, "invalid join link") ||
 		strings.Contains(text, "joinconversationbylink") ||
@@ -71,10 +73,13 @@ func classifyHashCheckError(err error) (string, string) {
 		strings.Contains(text, "9000") ||
 		strings.Contains(text, "error_code=951") ||
 		strings.Contains(text, "error_code=954") ||
+		strings.Contains(text, "data-conversation-by-link") ||
+		strings.Contains(text, "звонок заверш") ||
+		strings.Contains(text, "недействительна") ||
 		strings.Contains(text, "callunavailable"):
 		return "dead", "Звонок не найден или закрыт"
 	case strings.Contains(text, "flood") || strings.Contains(text, "rate limit") || strings.Contains(text, "error_code:29"):
-		return "limited", "VK временно ограничил запросы"
+		return "limited", "Сервис временно ограничил запросы"
 	case strings.Contains(text, "turn клиент") ||
 		strings.Contains(text, "turn listen") ||
 		strings.Contains(text, "turn allocate") ||
@@ -158,10 +163,10 @@ func main() {
 		}
 	}()
 
-	host := flag.String("turn", "", "свои TURN-адреса вместо адресов VK: IP или IP:порт через запятую")
+	host := flag.String("turn", "", "свои TURN-адреса вместо выданных сервисом: IP или IP:порт через запятую")
 	port := flag.String("port", "", "переопределить порт TURN")
 	listen := flag.String("listen", "127.0.0.1:9000", "локальный адрес")
-	vkHash := flag.String("vk", "", "хеши VK-звонков (через запятую)")
+	vkHash := flag.String("vk", "", "приглашения на звонки: хеш или ОК-ссылка ok.ru/joincall/... (через запятую)")
 	peerAddr := flag.String("peer", "", "адрес:порт VPS сервера")
 	numW := flag.Int("n", 9, "количество воркеров")
 	pingOnly := flag.Bool("ping-only", false, "запустить только замер задержки и выйти")
@@ -169,13 +174,13 @@ func main() {
 	deviceID := flag.String("device-id", "unknown", "уникальный ID устройства")
 	connPassword := flag.String("password", "", "пароль подключения")
 	captchaMode := flag.String("captcha-mode", "auto", "режим обхода капчи (auto/wv/rjs)")
-	vkAuthMode := flag.String("vk-auth", "anonymous", "режим VK авторизации (account/anonymous)")
-	vkAnonPath := flag.String("vk-anon-path", "vkcalls", "анонимный путь VK TURN (vkcalls/legacy)")
-	vkCredsFile := flag.String("vk-creds-file", "", "файл с TURN кредами от аккаунта VK")
-	goDNS := flag.String("go-dns", "yandex", "DNS для VK (yandex/cloudflare/google, doh-yandex/doh-cloudflare/doh-google, custom:IP или doh:URL)")
+	vkAuthMode := flag.String("vk-auth", "anonymous", "режим авторизации звонков (account/anonymous)")
+	vkAnonPath := flag.String("vk-anon-path", "vkcalls", "путь анонимных TURN-кредов (vkcalls/legacy)")
+	vkCredsFile := flag.String("vk-creds-file", "", "файл с TURN-кредами аккаунта")
+	goDNS := flag.String("go-dns", "yandex", "DNS движка (yandex/cloudflare/google, doh-yandex/doh-cloudflare/doh-google, custom:IP или doh:URL)")
 	dnsFallback := flag.String("dns-fallback", "", "DNS текущей сети (оператора/роутера) через запятую — запасной для -go-dns, основной для -go-dns operator")
 	obfsMode := flag.String("obfs", "audio", "режим обфускации (audio/video)")
-	checkHashes := flag.Bool("check-hashes", false, "проверить VK-хеши и выйти")
+	checkHashes := flag.Bool("check-hashes", false, "проверить приглашения на звонки и выйти")
 	checkTurn := flag.Bool("check-turn", true, "при -check-hashes также проверять установление TURN-соединения")
 	connMode := flag.String("mode", "vpn", "режим клиента (vpn|socks|rawtun)")
 	socksAddr := flag.String("socks", "127.0.0.1:1080", "локальный SOCKS5 (только -mode socks)")
@@ -184,9 +189,9 @@ func main() {
 	socksPass := flag.String("socks-pass", "", "пароль SOCKS5")
 	noDTLS := flag.Bool("notls", false, "прямой режим: RTP-obfs AEAD без DTLS поверх TURN (нужен сервер с -listen-direct)")
 	turnTCP := flag.Bool("turn-tcp", false, "то же, что -turn-transport tcp (оставлено для совместимости)")
-	turnTransport := flag.String("turn-transport", "", "транспорт до TURN-relay VK: udp или tcp (по умолчанию udp, или tcp при -turn-tcp)")
+	turnTransport := flag.String("turn-transport", "", "транспорт до TURN-relay: udp или tcp (по умолчанию udp, или tcp при -turn-tcp)")
 	tunFdSock := flag.String("tun-fd-sock", "", "unix-сокет для получения TUN fd от Android (только -mode rawtun)")
-	diagOnly := flag.Bool("diag", false, "проверить соединение через VK (TURN, сервер, пароль, порты, MTU) и выйти")
+	diagOnly := flag.Bool("diag", false, "проверить соединение через звонки (TURN, сервер, пароль, порты, MTU) и выйти")
 	diagKeyToken := flag.String("diag-key", "", "ключ диагностики сервера из ссылки (dk=)")
 	diagPortsFlag := flag.String("diag-ports", "", "порты сервера для проверки: dtls=56000,direct=56002,raw=56003")
 	diagAuto := flag.Bool("diag-auto", true, "проверять соединение автоматически, если туннель не поднимается")

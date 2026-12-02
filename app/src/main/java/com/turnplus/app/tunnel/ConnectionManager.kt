@@ -219,14 +219,32 @@ object ConnectionManager {
 
         // a) режим и выбранный сервер.
         val mode = override?.mode ?: settings.appMode().first()
-        val serverId = override?.serverId ?: currentSelectedId(settings, mode)
+        var serverId = override?.serverId ?: currentSelectedId(settings, mode)
         _uiState.update { it.copy(mode = mode) }
         if (serverId.isBlank()) {
             AppLogger.warn(SOURCE, "Подключение отклонено: сервер не выбран")
             recordError(mode, "Сервер не выбран")
             return@withLock Result.failure(IllegalStateException("Сервер не выбран"))
         }
-        val entry = registry.byId(serverId)
+        var entry = registry.byId(serverId)
+        if (entry == null) {
+            // Список серверов мог замениться подпиской — сохранённый id повис.
+            // Не отказываем в подключении: берём первый сервер того же типа,
+            // фиксируем его как выбранный и продолжаем уже с ним.
+            val fallback = firstServerOfMode(registry, mode)
+            if (fallback != null) {
+                AppLogger.warn(
+                    SOURCE,
+                    "Выбранный сервер отсутствует (id=$serverId) — переключаюсь на «${fallback.displayName}» (id=${fallback.id})",
+                )
+                when (mode) {
+                    AppMode.WDTT -> settings.setSelectedWdttServerId(fallback.id)
+                    AppMode.UNIVERSAL -> settings.setSelectedProxyServerId(fallback.id)
+                }
+                serverId = fallback.id
+                entry = fallback
+            }
+        }
         if (entry == null) {
             AppLogger.error(SOURCE, "Подключение отклонено: сервер не найден (id=$serverId)")
             recordError(mode, "Сервер не найден")
@@ -876,6 +894,13 @@ object ConnectionManager {
         AppMode.UNIVERSAL -> settings.selectedProxyServerId().first()
     }
 
+    /** Первый сервер нужного типа из реестра (fallback для устаревшего selected id). */
+    private suspend fun firstServerOfMode(registry: ServerRegistry, mode: AppMode): ServerEntry? =
+        when (mode) {
+            AppMode.WDTT -> registry.wdttServers().first().firstOrNull()?.let { ServerEntry.Wdtt(it) }
+            AppMode.UNIVERSAL -> registry.proxyServers().first().firstOrNull()?.let { ServerEntry.Universal(it) }
+        }
+
     /**
      * WdttParams из модели сервера: deviceId=ANDROID_ID; параметры соединения —
      * из AppSettings.wdttOverrideParams() (connectionMode/obfs/noDtls/transport/
@@ -923,7 +948,7 @@ object ConnectionManager {
             }
         }
         if (vkHashes.isBlank() && poolState.usePoolInTurnplus && poolState.calls.isNotEmpty()) {
-            throw IllegalStateException("В пуле «Мои VK-звонки» нет рабочих звонков — проверьте пул или создайте новые")
+            throw IllegalStateException("В пуле «Мои звонки» нет рабочих звонков — проверьте пул или создайте новые")
         }
         val override = settings.wdttOverrideParams()
         val effectiveWorkers = if (override.workersOverride > 0) {

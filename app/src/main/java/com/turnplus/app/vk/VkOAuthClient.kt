@@ -120,11 +120,11 @@ object VkOAuthClient {
                     val first = userObj.optString("first_name").trim()
                     val last = userObj.optString("last_name").trim()
                     val name = listOf(first, last).filter { it.isNotEmpty() }.joinToString(" ")
-                        .ifBlank { if (id.isNotBlank()) "VK ID $id" else "Аккаунт VK" }
+                        .ifBlank { if (id.isNotBlank()) "ID $id" else "Аккаунт" }
                     return@withContext VkUserProfile(userId = id, displayName = name)
                 }
             }
-            val fallbackName = if (fallbackUserId.isNotBlank()) "VK ID $fallbackUserId" else "Аккаунт VK"
+            val fallbackName = if (fallbackUserId.isNotBlank()) "ID $fallbackUserId" else "Аккаунт"
             VkUserProfile(userId = fallbackUserId, displayName = fallbackName)
         }
 
@@ -216,7 +216,7 @@ object VkOAuthClient {
             }
         }
         if (activeToken.isBlank()) {
-            return@withContext Result.failure(VkAuthExpiredException("Сначала подключите аккаунт VK"))
+            return@withContext Result.failure(VkAuthExpiredException("Сначала подключите аккаунт"))
         }
 
         val createdHashes = mutableListOf<String>()
@@ -257,35 +257,35 @@ object VkOAuthClient {
                 resp.body?.string().orEmpty()
             }
         }.getOrElse { err ->
-            return Result.failure(IllegalStateException("Сетевая ошибка VK API: ${err.message ?: "unknown"}"))
+            return Result.failure(IllegalStateException("Сетевая ошибка сервиса звонков: ${err.message ?: "unknown"}"))
         }
 
         if (body.isBlank()) {
-            return Result.failure(IllegalStateException("Пустой ответ от VK API"))
+            return Result.failure(IllegalStateException("Пустой ответ от сервиса звонков"))
         }
         val json = runCatching { JSONObject(body) }.getOrElse {
-            return Result.failure(IllegalStateException("Некорректный ответ VK API"))
+            return Result.failure(IllegalStateException("Некорректный ответ от сервиса звонков"))
         }
         if (json.has("error")) {
             val errObj = json.getJSONObject("error")
             val code = errObj.optInt("error_code", 0)
-            val msg = errObj.optString("error_msg", "VK API error")
+            val msg = errObj.optString("error_msg", "ошибка сервиса")
             return when (code) {
                 5, 1114, 1117 -> Result.failure(
-                    VkAuthExpiredException("Сессия VK истекла — подключите аккаунт VK заново"),
+                    VkAuthExpiredException("Сессия аккаунта истекла — подключите аккаунт заново"),
                 )
                 9, 6, 29 -> Result.failure(
-                    IllegalStateException("VK временно ограничил создание звонков (подождите немного)"),
+                    IllegalStateException("Сервис временно ограничил создание звонков (подождите немного)"),
                 )
                 14 -> Result.failure(
-                    IllegalStateException("VK запросил капчу при создании звонка — попробуйте позже или переподключите VK"),
+                    IllegalStateException("Сервис запросил капчу при создании звонка — попробуйте позже или переподключите аккаунт"),
                 )
-                else -> Result.failure(IllegalStateException("Ошибка VK ($code): $msg"))
+                else -> Result.failure(IllegalStateException("Ошибка сервиса ($code): $msg"))
             }
         }
         val joinLink = json.optJSONObject("response")?.optString("join_link").orEmpty()
         val hash = VkCallPoolLogic.normalizeInviteHash(joinLink)
-            ?: return Result.failure(IllegalStateException("VK вернул некорректную ссылку на звонок"))
+            ?: return Result.failure(IllegalStateException("Сервис вернул некорректную ссылку на звонок"))
         return Result.success(hash)
     }
 }

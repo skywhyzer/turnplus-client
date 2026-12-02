@@ -285,7 +285,7 @@ object ConnectionDiagnosticsRunner {
         upsertStep(
             DiagnosticStepResult(
                 id = "wdtt_dns",
-                title = "DNS для VK (${params.goDns})",
+                title = "DNS движка (${params.goDns})",
                 status = DiagnosticCheckStatus.RUNNING,
                 summary = "Проверка резолва login.vk.ru…",
             ),
@@ -296,7 +296,7 @@ object ConnectionDiagnosticsRunner {
         upsertStep(
             DiagnosticStepResult(
                 id = "wdtt_dns",
-                title = "DNS для VK (${dnsRes.title})",
+                title = "DNS движка (${dnsRes.title})",
                 status = if (dnsRes.reachable) DiagnosticCheckStatus.PASS else DiagnosticCheckStatus.FAIL,
                 summary = if (dnsRes.reachable) "Доступен (${dnsMs} мс)" else "Не отвечает",
                 detail = dnsRes.statusText,
@@ -350,7 +350,7 @@ object ConnectionDiagnosticsRunner {
 
         val recs = buildList {
             if (!dnsRes.reachable) {
-                add("Смените DNS для VK в настройках WDTT (например, Оператор / Яндекс / Cloudflare / DoH).")
+                add("Смените DNS движка в настройках WDTT (например, Оператор / Яндекс / Cloudflare / DoH).")
             }
             verdict?.actions?.forEach { action ->
                 when {
@@ -373,7 +373,7 @@ object ConnectionDiagnosticsRunner {
         val vDetail = buildString {
             append(verdict?.text ?: "Нет подробного вердикта от движка.")
             val rtt = verdict?.facts?.get("rtt_ms")
-            if (!rtt.isNullOrBlank()) append("\nRTT до сервера через VK TURN: $rtt мс")
+            if (!rtt.isNullOrBlank()) append("\nRTT до сервера через TURN: $rtt мс")
             val turn = verdict?.facts?.get("turn")
             val tr = verdict?.facts?.get("transport")
             if (!turn.isNullOrBlank()) append("\nTURN relay: $turn (${tr.orEmpty().uppercase()})")

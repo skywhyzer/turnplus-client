@@ -23,6 +23,7 @@ object LogSanitizer {
         """(?i)(?:^|\s)(-password|-vk|-diag-key|-socks-pass|-socks-user|-device-id)\s+("[^"]*"|'[^']*'|\S+)""",
     )
     private val VK_CALL_URL = Regex("""(?i)(vk\.com/call/join/)[A-Za-z0-9_-]+""")
+    private val OK_CALL_URL = Regex("""(?i)(ok\.ru/joincall/)[A-Za-z0-9_-]+""")
     private val VK_HASH_PHRASE = Regex("""(?i)(хеш(?:а|и|ей)?\s*[:=]\s*)([A-Za-z0-9_-]{6,})""")
     private val PIPE_SECRET_CMD = Regex(
         """(?i)\b(TURN_CREDS|CAPTCHA_RESULT|VK_AUTH_REQUIRED|GETCONF|GETCONF_RAW|AUTH)\|[^\r\n]+""",
@@ -40,6 +41,7 @@ object LogSanitizer {
         s = WDTT_LEGACY_URI.replace(s, "wdtt://***")
         s = QWDTT_SENSITIVE_QUERY.replace(s) { m -> "${m.groupValues[1]}***" }
         s = VK_CALL_URL.replace(s) { m -> "${m.groupValues[1]}***" }
+        s = OK_CALL_URL.replace(s) { m -> "${m.groupValues[1]}***" }
         s = SUB_URL_TOKEN.replace(s) { m -> "${m.groupValues[1]}***" }
         s = PIPE_SECRET_CMD.replace(s) { m -> "${m.groupValues[1]}|***" }
         s = CLI_FLAG_SECRET.replace(s) { m ->

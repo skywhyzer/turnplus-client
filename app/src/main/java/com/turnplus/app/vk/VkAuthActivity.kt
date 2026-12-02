@@ -149,7 +149,7 @@ class VkAuthActivity : ComponentActivity() {
         if (loginAttempt >= 2) {
             setResult(
                 Activity.RESULT_CANCELED,
-                Intent().putExtra(EXTRA_ERROR, "Ошибка входа VK: $reason"),
+                Intent().putExtra(EXTRA_ERROR, "Ошибка входа: $reason"),
             )
             finish()
             return
@@ -212,7 +212,7 @@ class VkAuthActivity : ComponentActivity() {
                         TopAppBar(
                             title = {
                                 Text(
-                                    text = if (finalizing) "Подключаем VK…" else "Вход через VK",
+                                    text = if (finalizing) "Подключаем аккаунт…" else "Вход через аккаунт",
                                     style = MaterialTheme.typography.titleMedium,
                                 )
                             },
@@ -365,7 +365,7 @@ class VkAuthActivity : ComponentActivity() {
             if (handledToken.compareAndSet(false, true)) {
                 setResult(
                     Activity.RESULT_CANCELED,
-                    Intent().putExtra(EXTRA_ERROR, "Авторизация VK отменена"),
+                    Intent().putExtra(EXTRA_ERROR, "Авторизация отменена"),
                 )
                 finish()
             }

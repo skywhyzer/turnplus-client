@@ -601,7 +601,7 @@ fun HomeScreen(
                                 )
                                 Spacer(Modifier.width(6.dp))
                                 Text(
-                                    text = "Мои VK-звонки: доступно ${vkPoolState.availableCount} из ${vkPoolState.totalCount}",
+                                    text = "Мои звонки: доступно ${vkPoolState.availableCount} из ${vkPoolState.totalCount}",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier.weight(1f),
@@ -631,7 +631,7 @@ fun HomeScreen(
                                     shape = RoundedCornerShape(10.dp),
                                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                                 ) {
-                                    Text("Мои VK-звонки", style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                                    Text("Мои звонки", style = MaterialTheme.typography.labelMedium, maxLines = 1)
                                 }
                                 OutlinedButton(
                                     onClick = { editingWdtt = activeWdtt },
@@ -981,8 +981,8 @@ fun HomeScreen(
                     OutlinedTextField(
                         value = editHash,
                         onValueChange = { editHash = it },
-                        label = { Text("VK-ссылка или хеш звонка") },
-                        placeholder = { Text("https://vk.com/call/join/...") },
+                        label = { Text("Ссылка на звонок или хеш") },
+                        placeholder = { Text("https://vk.com/call/join/... или https://ok.ru/joincall/...") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -1001,7 +1001,7 @@ fun HomeScreen(
                         }
                     }
                     Text(
-                        text = "На 1 VK-хеш работает до 27 потоков; 36 требует от 2 хешей.",
+                        text = "На 1 звонок работает до 27 потоков; 36 требует от 2 звонков.",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -1212,7 +1212,7 @@ private fun CompactServerCard(
                 )
                 val subtitle = when {
                     entry.lastError != null -> entry.lastError
-                    entry is ServerEntry.Wdtt && entry.server.vkHashes.isBlank() -> "Нажмите карандаш, чтобы задать VK-хеш"
+                    entry is ServerEntry.Wdtt && entry.server.vkHashes.isBlank() -> "Нажмите карандаш, чтобы задать ссылку на звонок"
                     entry is ServerEntry.Wdtt -> entry.server.peer.substringBefore(':')
                     else -> null
                 }
@@ -1233,7 +1233,7 @@ private fun CompactServerCard(
                 ) {
                     Icon(
                         imageVector = Icons.Outlined.Edit,
-                        contentDescription = "Изменить VK-хеш",
+                        contentDescription = "Изменить ссылку на звонок",
                         modifier = Modifier.size(16.dp),
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

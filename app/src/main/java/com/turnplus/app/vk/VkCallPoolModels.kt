@@ -20,7 +20,7 @@ data class VkPoolCall(
     val id: String = UUID.randomUUID().toString(),
     val label: String,
     val hash: String,
-    val joinUrl: String = "https://vk.com/call/join/$hash",
+    val joinUrl: String = if (hash.startsWith("http")) hash else "https://vk.com/call/join/$hash",
     val source: VkCallSource = VkCallSource.GENERATED,
     val status: VkCallStatus = VkCallStatus.UNKNOWN,
     val connectLatencyMs: Long? = null,
@@ -62,9 +62,23 @@ object VkCallPoolLogic {
 
     private val VALID_HASH_REGEX = Regex("^[A-Za-z0-9_-]{6,128}$")
 
+    /** Маркер ОК-ссылки приглашения в звонок (гостевой вход Одноклассников). */
+    private const val OK_JOIN_MARKER = "ok.ru/joincall/"
+
+    /** Канонический вид ОК-ссылки: хранится и передаётся в Go целиком. */
+    private const val OK_JOIN_PREFIX = "https://ok.ru/joincall/"
+
+    /** Хост ОК-ссылки: сам ok.ru или поддомен (m.ok.ru), схема http/https. */
+    private val OK_HOST_PREFIX_REGEX = Regex("^(?:https?://)?(?:[a-z0-9-]+\\.)*$")
+
+    /** Токен ОК-ссылки: буквы/цифры/-/_ (длина в контракте не ограничена). */
+    private val OK_TOKEN_REGEX = Regex("^[A-Za-z0-9_-]+$")
+
     /**
-     * Извлекает и проверяет хеш приглашения VK из ссылки вида
-     * https://vk.com/call/join/<hash> или сырого хеша.
+     * Извлекает и проверяет приглашение из ссылки VK (https://vk.com/call/join/<hash>),
+     * ссылки ОК (https://ok.ru/joincall/<token>) или сырого VK-хеша.
+     * Для ОК возвращает КАНОНИЧЕСКУЮ полную ссылку — в таком виде она хранится
+     * в пуле и передаётся в Go-движок (`-vk`). Иначе — VK-хеш.
      * Возвращает null, если строка не похожа на корректное приглашение.
      */
     fun normalizeInviteHash(rawInput: String): String? {
@@ -72,6 +86,17 @@ object VkCallPoolLogic {
         if (s.isEmpty()) return null
 
         val lower = s.lowercase()
+
+        // ОК-ссылка: приглашение гостевого входа в звонок Одноклассников.
+        val okIdx = lower.indexOf(OK_JOIN_MARKER)
+        if (okIdx >= 0 && OK_HOST_PREFIX_REGEX.matches(lower.substring(0, okIdx))) {
+            var okToken = s.substring(okIdx + OK_JOIN_MARKER.length)
+            val okCut = okToken.indexOfAny(charArrayOf('?', '#', '/'))
+            if (okCut >= 0) okToken = okToken.substring(0, okCut)
+            return okToken.trim().takeIf { OK_TOKEN_REGEX.matches(it) }
+                ?.let { OK_JOIN_PREFIX + it }
+        }
+
         val marker = "/call/join/"
         val idx = lower.indexOf(marker)
         if (idx >= 0) {

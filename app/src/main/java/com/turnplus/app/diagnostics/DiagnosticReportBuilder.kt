@@ -140,9 +140,9 @@ object DiagnosticReportBuilder {
                 sb.appendLine("- **RTP obfs:** ${wdtt.obfsMode}")
                 sb.appendLine("- **TURN транспорт:** ${wdtt.turnTransport}")
                 sb.appendLine("- **Свои TURN-хосты:** ${if (wdtt.turnHosts.isBlank()) "нет" else "заданы (${wdtt.turnHosts.split(',').size} шт., скрыто)"}")
-                sb.appendLine("- **DNS для VK:** ${wdtt.goDns}")
-                sb.appendLine("- **VK anon path:** ${wdtt.vkAnonPath}")
-                sb.appendLine("- **Глобальных VK-хешей:** $globalHashesCount")
+                sb.appendLine("- **DNS движка:** ${wdtt.goDns}")
+                sb.appendLine("- **Путь анонимного входа:** ${wdtt.vkAnonPath}")
+                sb.appendLine("- **Глобальных ссылок на звонки:** $globalHashesCount")
             }
 
             AppMode.UNIVERSAL -> {
@@ -170,7 +170,7 @@ object DiagnosticReportBuilder {
                 sb.appendLine("- **Тип:** WDTT (маск. адрес ${LogSanitizer.maskHost(host)}:$port)")
                 sb.appendLine("- **Порты:** direct=${if (s.directPort > 0) s.directPort else 56002}, raw=${if (s.rawPort > 0) s.rawPort else 56003}, local=${s.listenPort}")
                 sb.appendLine("- **Воркеров на хеш:** ${s.workersPerHash}")
-                sb.appendLine("- **VK-хешей у сервера:** $hashCount")
+                sb.appendLine("- **Ссылок на звонки у сервера:** $hashCount")
                 sb.appendLine("- **Пароль задан:** ${s.password.isNotBlank()}, **diagKey:** ${s.diagKey.isNotBlank()}")
                 sb.appendLine("- **Последняя проверка:** latency=${s.latencyMs?.let { "$it мс" } ?: "—"}, error=${s.lastError ?: "нет"}")
             }

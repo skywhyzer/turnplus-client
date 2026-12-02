@@ -784,7 +784,7 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
                     if (lineTrim.startsWith("HASH_POOL_EXHAUSTED|")) {
                         val reason = lineTrim.substringAfter("HASH_POOL_EXHAUSTED|").trim()
                         _hashEvents.tryEmit(WdttHashEvent.PoolExhausted(reason))
-                        handleCriticalError("Все VK-звонки в пуле недоступны. Проверьте пул или создайте новые.")
+                        handleCriticalError("Все звонки в пуле недоступны. Проверьте пул или создайте новые.")
                         return@forEachLine
                     }
 
@@ -1471,8 +1471,8 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
             val v = WdttDiagVerdict(
                 code = "config",
                 sev = "error",
-                title = "Не заданы VK-хеши звонка",
-                text = "Укажите VK-ссылку или хеш звонка в настройках сервера или в глобальных настройках WDTT.",
+                title = "Не заданы ссылки на звонки",
+                text = "Укажите ссылку на звонок (ok.ru/joincall/...) в настройках сервера или в глобальных настройках WDTT.",
             )
             return@withContext WdttDiagSessionState(running = false, verdict = v).also {
                 _diagnosticsState.value = it
@@ -2494,11 +2494,11 @@ class WdttEngine private constructor(private val appContext: Context) : VpnEngin
             lower.contains("lookup") || lower.contains("no such host") ->
                 "DNS не резолвит адрес — смените DNS в настройках сети приложения"
             lower.contains("turn квота") || lower.contains("quota") || lower.contains("486") ->
-                "VK исчерпал TURN-слоты — уменьшите число потоков или смените VK-хеш"
+                "Исчерпаны TURN-слоты — уменьшите число потоков или смените звонок"
             lower.contains("turn allocate") ->
-                "Ошибка TURN relay — VK может резать UDP; попробуйте другой хеш или режим капчи"
+                "Ошибка TURN relay — возможно, режется UDP; попробуйте другую ссылку на звонок или режим капчи"
             lower.contains("rate limit") || lower.contains("flood") || lower.contains("error 29") ->
-                "VK временно ограничил запросы — подождите или смените IP/хеш"
+                "Сервис временно ограничил запросы — подождите или смените IP/ссылку на звонок"
             lower.contains("rtp aead") || lower.contains("auth failed") ->
                 "Ошибка WRAP/RTP — неверный пароль или несовместимая версия сервера"
             lower.contains("timeout") || lower.contains("deadline") ->

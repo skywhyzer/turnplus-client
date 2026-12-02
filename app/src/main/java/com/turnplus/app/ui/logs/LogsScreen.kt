@@ -800,7 +800,7 @@ private fun buildRealPipelineStages(
             return listOf(
                 PipelineStage("Клиент", StageStatus.OK),
                 PipelineStage("DNS", StageStatus.OK),
-                PipelineStage("VK TURN", StageStatus.OK),
+                PipelineStage("TURN", StageStatus.OK),
                 PipelineStage("Сервер", StageStatus.OK),
                 PipelineStage("TUN", StageStatus.OK),
             )
@@ -809,7 +809,7 @@ private fun buildRealPipelineStages(
             return listOf(
                 PipelineStage("Клиент", StageStatus.IDLE),
                 PipelineStage("DNS", StageStatus.IDLE),
-                PipelineStage("VK TURN", StageStatus.IDLE),
+                PipelineStage("TURN", StageStatus.IDLE),
                 PipelineStage("Сервер", StageStatus.IDLE),
                 PipelineStage("TUN", StageStatus.IDLE),
             )
@@ -827,7 +827,7 @@ private fun buildRealPipelineStages(
             state is EngineState.Failed -> listOf(
                 PipelineStage("Клиент", StageStatus.OK),
                 PipelineStage("DNS", if (hasDnsErr) StageStatus.FAIL else StageStatus.OK),
-                PipelineStage("VK TURN", if (hasVkErr) StageStatus.FAIL else if (hasDnsErr) StageStatus.IDLE else StageStatus.WARN),
+                PipelineStage("TURN", if (hasVkErr) StageStatus.FAIL else if (hasDnsErr) StageStatus.IDLE else StageStatus.WARN),
                 PipelineStage("Сервер", if (hasServerErr) StageStatus.FAIL else StageStatus.IDLE),
                 PipelineStage("TUN", StageStatus.IDLE),
             )
@@ -835,7 +835,7 @@ private fun buildRealPipelineStages(
             "dns" in step -> listOf(
                 PipelineStage("Клиент", StageStatus.OK),
                 PipelineStage("DNS", StageStatus.ACTIVE),
-                PipelineStage("VK TURN", StageStatus.IDLE),
+                PipelineStage("TURN", StageStatus.IDLE),
                 PipelineStage("Сервер", StageStatus.IDLE),
                 PipelineStage("TUN", StageStatus.IDLE),
             )
@@ -843,7 +843,7 @@ private fun buildRealPipelineStages(
             "vk" in step || "капча" in step -> listOf(
                 PipelineStage("Клиент", StageStatus.OK),
                 PipelineStage("DNS", StageStatus.OK),
-                PipelineStage("VK TURN", StageStatus.ACTIVE),
+                PipelineStage("TURN", StageStatus.ACTIVE),
                 PipelineStage("Сервер", StageStatus.IDLE),
                 PipelineStage("TUN", StageStatus.IDLE),
             )
@@ -851,7 +851,7 @@ private fun buildRealPipelineStages(
             "wrap" in step || "turn" in step || "dtls" in step || "потоки" in step -> listOf(
                 PipelineStage("Клиент", StageStatus.OK),
                 PipelineStage("DNS", StageStatus.OK),
-                PipelineStage("VK TURN", StageStatus.OK),
+                PipelineStage("TURN", StageStatus.OK),
                 PipelineStage("Сервер", StageStatus.ACTIVE),
                 PipelineStage("TUN", StageStatus.IDLE),
             )
@@ -859,7 +859,7 @@ private fun buildRealPipelineStages(
             else -> listOf(
                 PipelineStage("Клиент", StageStatus.OK),
                 PipelineStage("DNS", StageStatus.OK),
-                PipelineStage("VK TURN", StageStatus.OK),
+                PipelineStage("TURN", StageStatus.OK),
                 PipelineStage("Сервер", StageStatus.OK),
                 PipelineStage("TUN", StageStatus.ACTIVE),
             )

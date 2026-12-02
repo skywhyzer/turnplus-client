@@ -94,6 +94,7 @@ import com.turnplus.app.deploy.SshDeployer
 import com.turnplus.app.servers.GeoIpResolver
 import com.turnplus.app.servers.ServerRegistry
 import com.turnplus.app.settings.AppSettings
+import com.turnplus.app.subscription.normalizeVkHashes
 import com.turnplus.app.subscription.parseQwdttUri
 import com.turnplus.app.ui.theme.TurnplusColors
 import com.turnplus.app.vk.VkAuthActivity
@@ -502,7 +503,8 @@ private fun DeployEditorView(
         sshKeyPassphrase = sshKeyPassphrase,
         sshKeyName = sshKeyName,
         ownerPassword = ownerPassword.trim(),
-        vkHashes = vkHashes.trim(),
+        // ОК-ссылки принимаются как есть и канонизируются (VK-хеши — как раньше).
+        vkHashes = normalizeVkHashes(vkHashes),
         dns1 = dns1.trim().ifBlank { "1.1.1.1" },
         dns2 = dns2.trim().ifBlank { "1.0.0.1" },
         manualPorts = manualPorts,
@@ -582,7 +584,7 @@ private fun DeployEditorView(
                     val joined = hashes.take(6).joinToString(",")
                     vkHashes = joined
                     generatingVkCalls = false
-                    snackbar.showSnackbar("Создано ${hashes.size} VK-звонков")
+                    snackbar.showSnackbar("Создано ${hashes.size} звонков")
                     launch { VkPoolHealthChecker.checkCalls(context, hashes) }
                     if (andThenDeploy) {
                         startDeploy(joined)
@@ -592,11 +594,11 @@ private fun DeployEditorView(
                     if (err is VkAuthExpiredException) {
                         vkPoolStore.disconnectAccount()
                     }
-                    snackbar.showSnackbar(err.message ?: "Не удалось создать VK-звонки")
+                    snackbar.showSnackbar(err.message ?: "Не удалось создать звонки")
                 }
             } catch (e: Exception) {
                 generatingVkCalls = false
-                snackbar.showSnackbar(e.message ?: "Ошибка генерации VK-звонков")
+                snackbar.showSnackbar(e.message ?: "Ошибка генерации звонков")
             }
         }
     }
@@ -823,8 +825,8 @@ private fun DeployEditorView(
                 OutlinedTextField(
                     value = vkHashes,
                     onValueChange = { vkHashes = it },
-                    label = { Text("VK-ссылка или хеш звонка") },
-                    placeholder = { Text("https://vk.com/call/join/...") },
+                    label = { Text("Ссылка на звонок или хеш") },
+                    placeholder = { Text("https://vk.com/call/join/... или https://ok.ru/joincall/...") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -848,7 +850,7 @@ private fun DeployEditorView(
                             } else {
                                 Icon(Icons.Outlined.Add, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(4.dp))
-                                Text("Создать 5 VK-звонков", style = MaterialTheme.typography.labelMedium)
+                                Text("Создать 5 звонков", style = MaterialTheme.typography.labelMedium)
                             }
                         }
                     } else {
@@ -871,7 +873,7 @@ private fun DeployEditorView(
                         onClick = onOpenVkCalls,
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
                     ) {
-                        Text("Мои VK-звонки", style = MaterialTheme.typography.labelMedium)
+                        Text("Мои звонки", style = MaterialTheme.typography.labelMedium)
                     }
                 }
 
@@ -1150,7 +1152,7 @@ private fun DeployEditorView(
                     )
                 }
                 Text(
-                    text = "Деплой временно доступен только для turnplus-server (WDTT/DTLS через VK TURN). " +
+                    text = "Деплой временно доступен только для turnplus-server (WDTT/DTLS через TURN). " +
                         "Режимы «комбо» и «только Reality» появятся позже.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1277,10 +1279,10 @@ private fun DeployEditorView(
     if (showGeneratePrompt) {
         AlertDialog(
             onDismissRequest = { showGeneratePrompt = false },
-            title = { Text("Создать пул VK-звонков?") },
+            title = { Text("Создать пул звонков?") },
             text = {
                 Text(
-                    "У вас пока нет созданных VK-звонков для этого сервера. Сгенерировать пул из 5 звонков через ваш аккаунт VK перед установкой? (У других пользователей останутся свои хеши.)",
+                    "У вас пока нет созданных звонков для этого сервера. Сгенерировать пул из 5 звонков перед установкой? (У других пользователей останутся свои ссылки.)",
                 )
             },
             confirmButton = {
@@ -1671,7 +1673,7 @@ private fun ServerAdminView(
                     OutlinedTextField(
                         value = vkHash,
                         onValueChange = { vkHash = it },
-                        label = { Text("VK-хеш (необязательно)") },
+                        label = { Text("Ссылка на звонок (необязательно)") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )

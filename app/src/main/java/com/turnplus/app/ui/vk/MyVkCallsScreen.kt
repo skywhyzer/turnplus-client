@@ -133,7 +133,7 @@ fun MyVkCallsScreen(
     fun startGenerating(count: Int) {
         if (generating || checkingAll) return
         generating = true
-        generationProgress = "Создаём звонки VK (0/$count)…"
+        generationProgress = "Создаём звонки (0/$count)…"
         scope.launch {
             try {
                 val res = VkOAuthClient.createCalls(
@@ -141,7 +141,7 @@ fun MyVkCallsScreen(
                     store = store,
                     count = count,
                 ) { created, total ->
-                    generationProgress = "Создаём звонки VK ($created/$total)…"
+                    generationProgress = "Создаём звонки ($created/$total)…"
                 }
                 res.onSuccess { hashes ->
                     store.addCalls(
@@ -175,7 +175,7 @@ fun MyVkCallsScreen(
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
             scope.launch {
-                snackbar.showSnackbar("Аккаунт VK подключён")
+                snackbar.showSnackbar("Аккаунт подключён")
                 if (pendingCreateAfterAuth) {
                     pendingCreateAfterAuth = false
                     startGenerating(createCount)
@@ -194,7 +194,7 @@ fun MyVkCallsScreen(
         snackbarHost = { SnackbarHost(snackbar) },
         topBar = {
             TopAppBar(
-                title = { Text("Мои VK-звонки") },
+                title = { Text("Мои звонки") },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "Назад")
@@ -226,7 +226,7 @@ fun MyVkCallsScreen(
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         Text(
-                            text = "Создайте собственные звонки через свой аккаунт VK и используйте их в TURNPLUS.",
+                            text = "Создайте собственные звонки и используйте их в TURNPLUS.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -240,7 +240,7 @@ fun MyVkCallsScreen(
                                 verticalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
                                 Text(
-                                    text = "Аккаунт VK",
+                                    text = "Аккаунт",
                                     style = MaterialTheme.typography.titleSmall,
                                     fontWeight = FontWeight.SemiBold,
                                 )
@@ -259,7 +259,7 @@ fun MyVkCallsScreen(
                                     )
                                     Text(
                                         text = if (poolState.account.connected) {
-                                            "Подключён · ${poolState.account.displayName.ifBlank { "VK" }}"
+                                            "Подключён · ${poolState.account.displayName.ifBlank { "Аккаунт" }}"
                                         } else {
                                             "Не подключён"
                                         },
@@ -280,7 +280,7 @@ fun MyVkCallsScreen(
                                         scope.launch {
                                             VkOAuthClient.clearWebViewCookies()
                                             store.disconnectAccount()
-                                            snackbar.showSnackbar("Аккаунт VK отключён")
+                                            snackbar.showSnackbar("Аккаунт отключён")
                                         }
                                     },
                                     enabled = !generating,
@@ -301,12 +301,12 @@ fun MyVkCallsScreen(
                                     shape = RoundedCornerShape(10.dp),
                                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                                 ) {
-                                    Text("Подключить VK", style = MaterialTheme.typography.labelLarge)
+                                    Text("Подключить аккаунт", style = MaterialTheme.typography.labelLarge)
                                 }
                             }
                         }
                         Text(
-                            text = "Авторизация через официальный VK. Приложение не запрашивает пароль в собственную форму.",
+                            text = "Авторизация через официальный сервис. Приложение не запрашивает пароль в собственную форму.",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -500,7 +500,7 @@ fun MyVkCallsScreen(
                         }
 
                         Text(
-                            text = "Проверка в пуле тестирует приглашение, вход в конференцию и TURN-соединение VK. Полный тест туннеля до VPS — на Главной и в Диагностике.",
+                            text = "Проверка в пуле тестирует приглашение, вход в конференцию и TURN-соединение. Полный тест туннеля до VPS — на Главной и в Диагностике.",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -532,7 +532,7 @@ fun MyVkCallsScreen(
         var manualError by remember { mutableStateOf<String?>(null) }
         AlertDialog(
             onDismissRequest = { showAddManualDialog = false },
-            title = { Text("Добавить VK-звонок") },
+            title = { Text("Добавить звонок") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(
@@ -542,7 +542,7 @@ fun MyVkCallsScreen(
                             manualError = null
                         },
                         label = { Text("Ссылка или хеш звонка") },
-                        placeholder = { Text("https://vk.com/call/join/...") },
+                        placeholder = { Text("https://vk.com/call/join/... или https://ok.ru/joincall/...") },
                         isError = manualError != null,
                         supportingText = manualError?.let { msg -> { Text(msg) } },
                         singleLine = false,
@@ -556,7 +556,7 @@ fun MyVkCallsScreen(
                     onClick = {
                         val hashes = VkCallPoolLogic.parseInviteHashes(manualInput)
                         if (hashes.isEmpty()) {
-                            manualError = "Укажите корректную ссылку vk.com/call/join/..."
+                            manualError = "Укажите корректную ссылку vk.com/call/join/... или ok.ru/joincall/..."
                             return@TextButton
                         }
                         showAddManualDialog = false
@@ -592,8 +592,8 @@ private fun VkCallRowCard(
         VkCallStatus.WORKING -> "Работает" to TurnplusColors.terminalGreen
         VkCallStatus.CHECKING -> "Проверяется" to TurnplusColors.terminalBlue
         VkCallStatus.UNREACHABLE -> "Не отвечает" to TurnplusColors.terminalRed
-        VkCallStatus.CAPTCHA -> "Капча VK" to TurnplusColors.terminalBlue
-        VkCallStatus.RATE_LIMITED -> "Лимит VK" to TurnplusColors.terminalRed
+        VkCallStatus.CAPTCHA -> "Капча" to TurnplusColors.terminalBlue
+        VkCallStatus.RATE_LIMITED -> "Лимит" to TurnplusColors.terminalRed
         VkCallStatus.UNKNOWN -> "Не проверен" to TurnplusColors.idle
     }
 

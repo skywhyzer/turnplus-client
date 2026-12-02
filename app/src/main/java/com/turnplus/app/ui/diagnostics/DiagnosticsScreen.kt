@@ -294,7 +294,7 @@ private fun ConnectionDiagTabContent(
                             color = MaterialTheme.colorScheme.secondaryContainer,
                         ) {
                             Text(
-                                text = if (ui.mode == AppMode.WDTT) "VK TURN / DTLS" else "libbox / Xray",
+                                text = if (ui.mode == AppMode.WDTT) "TURN / DTLS" else "libbox / Xray",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSecondaryContainer,
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
@@ -363,8 +363,8 @@ private fun ConnectionDiagTabContent(
                         Text(
                             text = if (ui.mode == AppMode.WDTT) {
                                 "• Физическую сеть, системные DNS, VPN-разрешение и фон\n" +
-                                    "• Доступность DNS до VK (login.vk.ru)\n" +
-                                    "• Получение TURN relay от VK и ответ сервера через VK TURN\n" +
+                                    "• Доступность DNS движка\n" +
+                                    "• Получение TURN relay и ответ сервера через TURN\n" +
                                     "• Проверку пароля, прохождение пакетов 1100 Б и резервных портов"
                             } else {
                                 "• Физическую сеть, системные DNS, VPN-разрешение и фон\n" +

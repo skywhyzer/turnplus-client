@@ -126,6 +126,11 @@ func isFatalCallCredsError(err error) bool {
 	if _, ok := asCallUnavailableError(err); ok {
 		return true
 	}
+	// VK закрыл анонимный вход в звонки: VK-хеш нерабочий навсегда, пул должен
+	// пометить его HASH_FAILED и переключиться на следующий (нужна ОК-ссылка).
+	if _, ok := asVKAnonymousDisabledError(err); ok {
+		return true
+	}
 	var vkErr *vkCallsVKAPIError
 	if errors.As(err, &vkErr) {
 		if vkErr.Code == 951 || vkErr.Code == 954 || (vkErr.Code >= 9000 && vkErr.Code <= 9999) {
@@ -136,5 +141,7 @@ func isFatalCallCredsError(err error) bool {
 	return strings.Contains(text, "call not found") ||
 		strings.Contains(text, "invalid join link") ||
 		strings.Contains(text, "callunavailable") ||
-		strings.Contains(text, "хеш мёртв")
+		strings.Contains(text, "хеш мёртв") ||
+		strings.Contains(text, "anonymous calls are disabled") ||
+		strings.Contains(text, "анонимный вход")
 }

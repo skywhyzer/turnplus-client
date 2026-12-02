@@ -201,7 +201,7 @@ object VkPoolHealthChecker {
             process.destroyForcibly()
             throw e
         } catch (e: Exception) {
-            AppLogger.warn(SOURCE, "Ошибка проверки пула VK: ${e.message ?: "unknown"}")
+            AppLogger.warn(SOURCE, "Ошибка проверки пула: ${e.message ?: "unknown"}")
         } finally {
             killer.interrupt()
             if (process.isAlive) {
@@ -234,7 +234,7 @@ object VkPoolHealthChecker {
         }
 
         val okCount = results.values.count { it.status == VkCallStatus.WORKING }
-        AppLogger.info(SOURCE, "Проверка пула VK завершена: доступно $okCount из ${results.size}")
+        AppLogger.info(SOURCE, "Проверка пула завершена: доступно $okCount из ${results.size}")
         Result.success(results)
     }
 

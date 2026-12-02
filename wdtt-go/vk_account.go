@@ -177,11 +177,11 @@ func handleTurnCredsStdinLine(line string) {
 		log.Printf("[VK Auth] TURN_CREDS rejected: empty fields for link %s", link)
 		return
 	}
-		injectTurnCreds(link, payload.User, payload.Pass, payload.URLs)
-		normalized := turnURLsToAddresses(payload.URLs)
-		payload.URLs = cloneStringSlice(normalized)
-		drainTurnCredsResult()
-		TurnCredsResultChan <- payload
+	injectTurnCreds(link, payload.User, payload.Pass, payload.URLs)
+	normalized := turnURLsToAddresses(payload.URLs)
+	payload.URLs = cloneStringSlice(normalized)
+	drainTurnCredsResult()
+	TurnCredsResultChan <- payload
 	log.Printf("[VK Auth] Account TURN creds received for link %s (urls=%d)", link, len(payload.URLs))
 }
 
@@ -214,6 +214,14 @@ func requestAccountTurnCreds(ctx context.Context, link string, streamID int) (st
 }
 
 func shortLink(link string) string {
+	// ОК-ссылка-приглашение — это «хеш» нового формата: в логах показываем
+	// узнаваемый ok.ru/joincall/<начало токена>, а не первые 8 символов URL.
+	if _, token, ok := normalizeOKCallLink(link); ok {
+		if len(token) > 8 {
+			token = token[:8]
+		}
+		return "ok.ru/joincall/" + token + "..."
+	}
 	if len(link) <= 8 {
 		return link
 	}

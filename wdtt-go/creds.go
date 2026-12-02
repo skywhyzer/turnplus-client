@@ -61,9 +61,102 @@ func asCallUnavailableError(err error) (*CallUnavailableError, bool) {
 	return nil, false
 }
 
+// ─── VK закрыл анонимный вход в звонки (02.12.2026) ───
+
+// VKAnonymousDisabledError — VK отвечает 960/9005 «Call requires auth:
+// anonymous calls are disabled» на анонимный вход в звонок. Это не «звонок
+// мёртв» и не временный сбой: анонимный VK-путь закрыт, приглашение нужно в
+// виде полной ОК-ссылки (ok.ru/joincall/...). Ошибка фатальна для хеша — пул
+// помечает приглашение нерабочим (HASH_FAILED) и переключается на следующее.
+type VKAnonymousDisabledError struct {
+	Code    int
+	Message string
+}
+
+func (e *VKAnonymousDisabledError) Error() string {
+	code := 0
+	msg := ""
+	if e != nil {
+		code = e.Code
+		msg = strings.TrimSpace(e.Message)
+	}
+	base := fmt.Sprintf("Анонимный вход в звонки закрыт (код %d); используйте ОК-ссылку ok.ru/joincall/...", code)
+	if msg == "" {
+		return base
+	}
+	return fmt.Sprintf("%s (%s)", base, msg)
+}
+
+func asVKAnonymousDisabledError(err error) (*VKAnonymousDisabledError, bool) {
+	var anonErr *VKAnonymousDisabledError
+	if errors.As(err, &anonErr) {
+		return anonErr, true
+	}
+	return nil, false
+}
+
+// isVKAnonymousDisabledCode — коды VK, которыми закрывают анонимный вход.
+// 960 — специализированный код «звонок требует авторизации»; 9005 входит в
+// исторический диапазон call-ошибок 9000-9999, поэтому сам по себе он ещё не
+// признак закрытого анонимного входа (см. vkAnonymousDisabledError).
+func isVKAnonymousDisabledCode(code int) bool {
+	return code == 960 || code == 9005
+}
+
+// vkAnonymousDisabledText ищет характерный текст закрытого анонимного входа.
+func vkAnonymousDisabledText(msg string) bool {
+	text := strings.ToLower(msg)
+	return strings.Contains(text, "anonymous calls are disabled") ||
+		strings.Contains(text, "anonymous calls disabled")
+}
+
+// vkAnonymousAuthRequiredText ищет текст «звонок требует авторизации» — именно
+// им VK сопровождает 960/9005 после закрытия анонимного входа.
+func vkAnonymousAuthRequiredText(msg string) bool {
+	text := strings.ToLower(msg)
+	return strings.Contains(text, "requires auth") ||
+		strings.Contains(text, "require auth") ||
+		strings.Contains(text, "auth required") ||
+		strings.Contains(text, "требует авторизации")
+}
+
+// vkAnonymousDisabledError распознаёт в ответе VK ошибку «анонимный вход
+// закрыт»: по тексту «anonymous calls are disabled» (любой код), по коду 960
+// или по 9005 с текстом «requires auth». Проверяется ДО fatalCallError, иначе
+// 9005 из диапазона 9000-9999 трактуется как CallUnavailableError «call not
+// found». Для 9005 с посторонним текстом прежняя трактовка сохраняется.
+func vkAnonymousDisabledError(resp map[string]interface{}) *VKAnonymousDisabledError {
+	errObj, ok := resp["error"].(map[string]interface{})
+	if !ok {
+		return nil
+	}
+	code := vkErrorCode(errObj["error_code"])
+	msg, _ := errObj["error_msg"].(string)
+
+	hasText := vkAnonymousDisabledText(msg)
+	if !hasText && !isVKAnonymousDisabledCode(code) {
+		return nil
+	}
+	// 9005 лежит в историческом диапазоне call-ошибок 9000-9999: без текста
+	// «requires auth» сохраняем прежнюю трактовку (CallUnavailableError
+	// «call not found»). 960 — специализированный код, распознаётся и без текста.
+	if !hasText && code == 9005 && !vkAnonymousAuthRequiredText(msg) {
+		return nil
+	}
+	return &VKAnonymousDisabledError{Code: code, Message: msg}
+}
+
 func fatalCallError(resp map[string]interface{}) *CallUnavailableError {
 	errObj, ok := resp["error"].(map[string]interface{})
 	if !ok {
+		return nil
+	}
+
+	// 960/9005 с «anonymous calls are disabled» — это не «call not found», а
+	// закрытый анонимный вход: обрабатывается отдельным VKAnonymousDisabledError
+	// (проверяется в vkCallsAPIError/getTokenChain до этого вызова). Диапазон
+	// 9000-9999 ниже не меняем — 9005 без этого текста остаётся прежним.
+	if vkAnonymousDisabledError(resp) != nil {
 		return nil
 	}
 
@@ -305,6 +398,25 @@ func fetchVkCredsSerialized(ctx context.Context, link string, streamID int) (str
 // ─── Main credential fetcher (rotates through stable credential sets) ───
 
 func fetchVkCreds(ctx context.Context, link string, streamID int) (string, string, []string, error) {
+	// Приглашение может быть ПОЛНОЙ ОК-ссылкой (https://ok.ru/joincall/<token>)
+	// — это «хеш» нового формата после закрытия VK анонимного входа. Для неё
+	// работает только ОК-путь; VK-методы к ОК-звонку неприменимы, поэтому
+	// fallback на vkcalls/legacy не делаем (и режимы -vk-auth/-vk-anon-path не
+	// влияют: ОК-креды получаем сами).
+	if isOKCallLink(link) {
+		user, pass, addrs, err := okCallsCredsFunc(ctx, link, streamID)
+		if err != nil {
+			if callErr, ok := asCallUnavailableError(err); ok {
+				log.Printf("[STREAM %d] [VK Auth] OK Calls path returned non-retryable call error: %v", streamID, callErr)
+				return "", "", nil, callErr
+			}
+			log.Printf("[STREAM %d] [VK Auth] OK Calls path failed: %s", streamID, describeVKCallsFailure(err))
+			return "", "", nil, err
+		}
+		log.Printf("[STREAM %d] [VK Auth] Success via OK Calls path", streamID)
+		return user, pass, addrs, nil
+	}
+
 	if getVkAuthMode() == "account" {
 		return fetchAccountVkCreds(ctx, link, streamID)
 	}
@@ -321,6 +433,10 @@ func fetchVkCreds(ctx context.Context, link string, streamID int) (string, strin
 			if callErr, ok := asCallUnavailableError(err); ok {
 				log.Printf("[STREAM %d] [VK Auth] VK Calls path returned non-retryable call error: %v", streamID, callErr)
 				return "", "", nil, callErr
+			}
+			if anonErr, ok := asVKAnonymousDisabledError(err); ok {
+				log.Printf("[STREAM %d] [VK Auth] %v — fallback на legacy не поможет", streamID, anonErr)
+				return "", "", nil, anonErr
 			}
 			log.Printf("[STREAM %d] [VK Auth] VK Calls path failed (%s), falling back to legacy", streamID, describeVKCallsFailure(err))
 		}
@@ -347,6 +463,13 @@ func fetchVkCreds(ctx context.Context, link string, streamID int) (string, strin
 
 		if callErr, ok := asCallUnavailableError(err); ok {
 			return "", "", nil, callErr
+		}
+
+		// VK закрыл анонимный вход: ни смена client_id, ни повтор не помогут,
+		// приглашение фатально нерабочее для VK-пути (нужна ОК-ссылка).
+		if anonErr, ok := asVKAnonymousDisabledError(err); ok {
+			log.Printf("[STREAM %d] [VK Auth] %v — прекращаю попытки", streamID, anonErr)
+			return "", "", nil, anonErr
 		}
 
 		if strings.Contains(err.Error(), "CAPTCHA_WAIT_REQUIRED") || strings.Contains(err.Error(), "FATAL_CAPTCHA") {
@@ -461,6 +584,9 @@ func getTokenChain(ctx context.Context, link string, streamID int, creds VKCrede
 	resp, err = doRequest(data, "https://api.vk.ru/method/calls.getCallPreview?v=5.275&client_id="+creds.ClientID)
 	if err != nil {
 		log.Printf("[STREAM %d] [VK Auth] Warning: getCallPreview failed: %v", streamID, err)
+	} else if anonErr := vkAnonymousDisabledError(resp); anonErr != nil {
+		log.Printf("[STREAM %d] [VK Auth] getCallPreview: %v", streamID, anonErr)
+		return "", "", nil, anonErr
 	} else if callErr := fatalCallError(resp); callErr != nil {
 		log.Printf("[STREAM %d] [VK Auth] getCallPreview returned non-retryable call error: %v", streamID, callErr)
 		return "", "", nil, callErr
@@ -484,6 +610,10 @@ func getTokenChain(ctx context.Context, link string, streamID int, creds VKCrede
 		}
 
 		if errObj, hasErr := resp["error"].(map[string]interface{}); hasErr {
+			if anonErr := vkAnonymousDisabledError(resp); anonErr != nil {
+				log.Printf("[STREAM %d] [VK Auth] getAnonymousToken: %v", streamID, anonErr)
+				return "", "", nil, anonErr
+			}
 			if callErr := fatalCallError(resp); callErr != nil {
 				log.Printf("[STREAM %d] [VK Auth] getAnonymousToken returned non-retryable call error: %v", streamID, callErr)
 				return "", "", nil, callErr

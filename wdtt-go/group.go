@@ -487,6 +487,14 @@ func normalizeVKJoinHash(input string) string {
 		return ""
 	}
 
+	// Приглашение может быть ПОЛНОЙ ОК-ссылкой (ok.ru/joincall/<token>) — это
+	// «хеш» нового формата после закрытия VK анонимного входа. Такую ссылку
+	// храним и передаём ЦЕЛИКОМ в каноническом виде, VK-валидаторы к ней не
+	// применяем (она содержит : / . и не проходит isValidNormalizedVKHash).
+	if canonical, _, ok := normalizeOKCallLink(s); ok {
+		return canonical
+	}
+
 	lower := strings.ToLower(s)
 	if idx := strings.Index(lower, "/call/join/"); idx >= 0 {
 		s = s[idx+len("/call/join/"):]

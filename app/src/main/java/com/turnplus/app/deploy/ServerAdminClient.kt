@@ -415,11 +415,11 @@ object ServerAdminClient {
     private suspend fun resolveRouteHost(server: ManagedVpsServer, route: AgentRoute): String {
         if (route.kind != AgentRouteKind.EMERGENCY_VK) return route.host
         val provider = emergencyTunnelProvider
-            ?: error("Аварийный VK-туннель недоступен: провайдер не подключён")
+            ?: error("Аварийный туннель недоступен: провайдер не подключён")
         val inner = provider.openTemporaryTunnel(server)
-            ?: error("Не удалось поднять аварийный VK-туннель до ${server.host}")
+            ?: error("Не удалось поднять аварийный туннель до ${server.host}")
         val clean = inner.trim()
-        require(clean.isNotEmpty()) { "Аварийный VK-туннель вернул пустой внутренний адрес" }
+        require(clean.isNotEmpty()) { "Аварийный туннель вернул пустой внутренний адрес" }
         return clean
     }
 

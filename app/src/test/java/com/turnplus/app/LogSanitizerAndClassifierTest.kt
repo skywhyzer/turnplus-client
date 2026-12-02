@@ -25,6 +25,7 @@ class LogSanitizerAndClassifierTest {
             qwdtt://config?name=VPS&peer=1.2.3.4:56000&pass=myVpsPass&dk=diagSecret32&hashes=hashOne,hashTwo
             wdtt://1.2.3.4:56000:56001:9000:legacyPass:hashLegacy
             https://vk.com/call/join/AbCdEf123456
+            https://ok.ru/joincall/OkJoinTok_987?from=test
             https://panel.example.org/sub/secretSubToken999?format=json
             cmd: libwdtt.so -peer 1.2.3.4:56000 -password superSecretPass -vk vkHash1,vkHash2 -diag-key diagKeyVal -device-id androidId12345
             Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.secret
@@ -48,6 +49,7 @@ class LogSanitizerAndClassifierTest {
             "hashOne",
             "legacyPass",
             "AbCdEf123456",
+            "OkJoinTok_987",
             "secretSubToken999",
             "superSecretPass",
             "vkHash1",
@@ -63,6 +65,7 @@ class LogSanitizerAndClassifierTest {
         assertTrue(clean.contains("vless://***@example.com"))
         assertTrue(clean.contains("hy2://***@example.net"))
         assertTrue(clean.contains("vk.com/call/join/***"))
+        assertTrue(clean.contains("ok.ru/joincall/***"))
         assertTrue(clean.contains("[PRIVATE_KEY_REDACTED]"))
     }
 

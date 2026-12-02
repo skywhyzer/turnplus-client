@@ -27,6 +27,40 @@ class VkCallPoolTest {
     }
 
     @Test
+    fun normalizeInviteHashCanonicalizesOkJoinLinks() {
+        assertEquals(
+            "https://ok.ru/joincall/AbCdEf_12345-xy",
+            VkCallPoolLogic.normalizeInviteHash("https://ok.ru/joincall/AbCdEf_12345-xy?foo=1#bar"),
+        )
+        assertEquals(
+            "https://ok.ru/joincall/tok",
+            VkCallPoolLogic.normalizeInviteHash("HTTP://OK.RU/JOINCALL/tok"),
+        )
+        assertEquals(
+            "https://ok.ru/joincall/tok",
+            VkCallPoolLogic.normalizeInviteHash("https://m.ok.ru/joincall/tok/"),
+        )
+        // Прочие хосты и неполные ОК-ссылки — по-прежнему null.
+        assertNull(VkCallPoolLogic.normalizeInviteHash("https://example.com/not-a-call"))
+        assertNull(VkCallPoolLogic.normalizeInviteHash("https://ok.ru/joincall/"))
+    }
+
+    @Test
+    fun selectHashesForSessionKeepsFullOkJoinLinks() {
+        val okLink = "https://ok.ru/joincall/AbCdEf_12345-xy"
+        val calls = listOf(
+            VkPoolCall(
+                id = "1",
+                label = "ОК-звонок",
+                hash = okLink,
+                status = VkCallStatus.WORKING,
+                connectLatencyMs = 120L,
+            ),
+        )
+        assertEquals(listOf(okLink), VkCallPoolLogic.selectHashesForSession(calls))
+    }
+
+    @Test
     fun selectHashesForSessionPrioritizesFastestWorkingAndExcludesBroken() {
         val calls = listOf(
             VkPoolCall(
